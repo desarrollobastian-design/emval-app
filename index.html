@@ -4304,6 +4304,63 @@ const _CORREOS_PAUSA_CUOTA_MS = 6 * 60 * 60 * 1000;
 // tiene que ver el MISMO dia.
 const _CORREOS_ALERTA_MS = 15 * 60 * 1000;
 
+/* ─── EL CORREO QUE NO CABIA Y SE LEYO COMO "SE ACABO LA CUOTA" — Pedro, 01-12-2026, 14:08 ──────
+   Pedro marco 34 cotizaciones y apreto "Enviar email". La app armaba UN solo correo con las 34
+   tarjetas dentro y le contesto "El correo está caído: se acabó la cuota de correos del servicio".
+   La cuota tenia margen (panel de EmailJS revisado el 24-11, recien renovado).
+   Medido con el codigo real (01-12-2026): cada tarjeta pesa ~1,6-1,9 KB, y 34 dan un request
+   de 53-62 KB. EmailJS publica "Requests up to 50Kb" para el plan Free (pagina de precios, leida
+   01-12-2026), y un usuario del plan Personal reporta el mismo tope de 50 KB en las variables
+   (github.com/orgs/emailjs-com/discussions/202). Ni el texto ni el status de ese rechazo estan
+   documentados, y `_clasificarErrorCorreo` marcaba como 'cuota' cualquier 4xx que dijera "limit"
+   o "exceed": el correo demasiado grande DETENIA la cola del telefono 6 h y le decia a Pedro que
+   el servicio estaba caido. SIN VER todavia: el "Ultimo error" exacto en el telefono de Pedro.
+   Por eso el arreglo no depende de adivinar ese texto:
+     1. `_emailjsSend` no manda un correo que pase `_CORREOS_MAX_BYTES`: lo rechaza aca, sin gastar
+        una request, con la clase 'tamano', que NO detiene la cola (es ESE correo, no la cuenta).
+     2. Las cotizaciones y las hojas se mandan en tramos de hasta `_CORREOS_TRAMO_BYTES`: 34
+        cotizaciones salen en 2 correos por destinatario, cada uno dice "correo 1 de 2".
+   El tramo queda bajo la guardia a proposito: el encabezado "correo N de M" y la direccion de
+   cada destinatario suman bytes despues de medir. */
+const _CORREOS_MAX_BYTES = 45 * 1024;
+const _CORREOS_TRAMO_BYTES = 36 * 1024;
+// EmailJS publica "1 request per second". Los envios de varios correos seguidos (destinatarios x
+// tramos) se espacian para no chocar con ese limite: un 429 se clasifica 'cuota' y detendria la cola.
+const _CORREOS_ESPACIO_MS = 1100;
+
+// Bytes que viajan en el cuerpo del request: los params en JSON, en UTF-8 (las tildes pesan 2).
+function _pesoCorreo(params) {
+  let s = '';
+  try { s = JSON.stringify(params || {}); } catch(e) { return 0; }
+  try { if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(s).length; } catch(e) {}
+  try { return unescape(encodeURIComponent(s)).length; } catch(e) { return s.length; }
+}
+
+// Parte `n` documentos en tramos consecutivos [desde, hasta) cuyo correo no pase `tope`.
+// `pesoDe(desde, hasta)` mide el correo de ese tramo. Cada tramo lleva al menos uno: un documento
+// que solo ya no cabe va en su propio tramo y lo ataja la guardia de `_emailjsSend`, con su motivo.
+function _tramosPorPeso(n, pesoDe, tope) {
+  const tramos = [];
+  let desde = 0;
+  while (desde < n) {
+    let hasta = desde + 1;
+    while (hasta < n && pesoDe(desde, hasta + 1) <= tope) hasta++;
+    tramos.push([desde, hasta]);
+    desde = hasta;
+  }
+  return tramos;
+}
+
+// Lo que queda escrito en el aviso que no cabe. La barra muestra 120 caracteres: cabe entero.
+function _textoCorreoGrande(peso) {
+  return 'Correo muy grande (' + Math.ceil(peso / 1024) + ' KB, máx. ' + Math.round(_CORREOS_MAX_BYTES / 1024) +
+    '). Envíalo de nuevo desde la app: sale en partes.';
+}
+
+function _esperarEntreCorreos(ms) {
+  return new Promise(function(r) { setTimeout(r, ms); });
+}
+
 /* ─── EL AVISO QUE SE MANDO DOS VECES — caso OT #614727, 14 y 15-08-2026 ──────────────────────
    Pedro recibio DOS correos "OT #614727 completada" con un dia de diferencia y creyo que se
    habia duplicado el trabajo. No se duplico: en `ordenes` hay UNA sola OT 614727 (UNIMARC
@@ -4391,12 +4448,20 @@ function _backoffCorreo(intentos) {
 //   clase   → ¿se reintenta, o se corta la cola?      (no cambia: es la regla que salvo la cuota)
 //   ambiguo → ¿el POST alcanzo a llegar al servidor?  (nuevo: decide si el reenvio va MARCADO)
 // El 5xx entra como ambiguo a proposito: EmailJS pudo despachar el correo y fallar al responder.
+//   tamano    → ESE correo no cabe (guardia de `_emailjsSend`, 413, o un 4xx que habla de tamaño).
+//               No es la cuenta ni la cuota: el resto de la cola sale igual. Caso del 01-12-2026,
+//               ver el bloque de `_CORREOS_MAX_BYTES`. Va ANTES que la heuristica de cuota: un
+//               "size limit exceeded" dice "limit" y "exceed", y eso lo convertia en "se acabo la cuota".
 function _clasificarErrorCorreo(e) {
   const status = (e && typeof e.status === 'number') ? e.status : null;
   const texto = String((e && (e.text || e.message)) || e || '');
   const dice = /limit|quota|exceed|too many/i.test(texto);
+  const deTamano = (!!e && e._tamano === true) || status === 413 ||
+    (status !== null && status >= 400 && status < 500 && status !== 426 && status !== 429 && status !== 402 &&
+     !/quota|monthly|too many/i.test(texto) && /\bsize\b|too large|payload|\d+\s*kb\b/i.test(texto));
   let clase;
-  if (status === null || status === 0) clase = 'red';
+  if (deTamano) clase = 'tamano';
+  else if (status === null || status === 0) clase = 'red';
   else if (status === 426 || status === 429 || status === 402 || dice) clase = 'cuota';
   else if (status >= 500) clase = 'proveedor';
   else if (status >= 400) clase = 'cuenta';
@@ -4406,7 +4471,16 @@ function _clasificarErrorCorreo(e) {
 }
 
 function _cargarBloqueoCorreos() {
-  try { return JSON.parse(localStorage.getItem(_CORREOS_BLOQUEO_KEY) || 'null'); } catch(e) { return null; }
+  let b = null;
+  try { b = JSON.parse(localStorage.getItem(_CORREOS_BLOQUEO_KEY) || 'null'); } catch(e) { return null; }
+  // Migracion del 01-12-2026: la version anterior guardo como bloqueo de CUOTA el rechazo de un
+  // correo demasiado grande. No es un bloqueo —es ese correo— asi que se borra al leerlo; el aviso
+  // culpable queda rendido en el proximo ciclo (la guardia lo ataja sin llamar al servidor).
+  if (b && b.clase === 'cuota' && _clasificarErrorCorreo({ status: b.status, text: b.texto }).clase === 'tamano') {
+    try { localStorage.removeItem(_CORREOS_BLOQUEO_KEY); } catch(e) {}
+    return null;
+  }
+  return b;
 }
 function _guardarBloqueoCorreos(b) {
   try {
@@ -4472,6 +4546,14 @@ const _EMAILJS_TEMPLATE_OT = 'template_agzfcux';   // aviso de OT completada
 // desencola solo y el aviso no se reenvia nunca.
 function _emailjsSend(params, service, template, alConfirmarTarde) {
   const t0 = Date.now();
+  // Un correo que no cabe no se manda: el servidor lo rechazaria igual, gastando la request, y con
+  // un texto que se confundia con la cuota. Se rechaza aca, sin red, con su motivo en palabras.
+  const peso = _pesoCorreo(params);
+  if (peso > _CORREOS_MAX_BYTES) {
+    const eg = new Error(_textoCorreoGrande(peso));
+    eg.status = 413; eg.text = eg.message; eg._tamano = true; eg._fase = 'no-salio'; eg._ms = 0;
+    return Promise.reject(eg);
+  }
   const envio = emailjs.send(service || _EMAILJS_SERVICE_OT, template || _EMAILJS_TEMPLATE_OT, params);
   if (typeof alConfirmarTarde === 'function') {
     envio.then(function(){ try { alConfirmarTarde(); } catch(e) {} }, function(){});
@@ -4631,7 +4713,10 @@ function _numOTCorreo(n) {
 // `amb`: el envio que fallo pudo haber salido igual. No cambia si se reintenta —eso lo decide
 // `clase`— sino COMO: un aviso con `posibleEnvio` se reenvia MARCADO. Antes los dos casos iban
 // en la misma bolsa y por eso el reenvio del 15-08 llego indistinguible del original.
-function _encolarCorreo(params, motivo, opts, amb) {
+// `rendido`: el aviso no puede salir tal como esta (motivo en texto, hoy solo 'tamano': no cabe en
+// un correo). Se guarda IGUAL —ningun aviso desaparece— pero ya rendido y visible, sin reintentos
+// automaticos: los params viajan congelados, asi que insistir daria el mismo rechazo.
+function _encolarCorreo(params, motivo, opts, amb, rendido) {
   opts = opts || {};
   const clave = _claveCorreo(params, opts.template);
   const desp = _idDespacho(params, opts);
@@ -4644,11 +4729,14 @@ function _encolarCorreo(params, motivo, opts, amb) {
     // intento el POST pudo haber salido, todos los reenvios siguientes van marcados.
     if (amb && !ya.posibleEnvio) { ya.posibleEnvio = true; ya.intentadoEn = ya.intentadoEn || Date.now(); }
     if (!ya.despacho) ya.despacho = desp;
+    if (rendido) { ya.fallido = true; ya.motivoFallo = String(rendido); ya.ultimoError = motivo || ya.ultimoError; }
     _guardarCorreosPendientes(lista);
+    if (rendido) actualizarIndicadorPendientes();
     return;
   }
   lista.push({
-    clave: clave, intentos: 0, creadoEn: Date.now(), fallido: false,
+    clave: clave, intentos: 0, creadoEn: Date.now(), fallido: !!rendido,
+    motivoFallo: rendido ? String(rendido) : '',
     proximoIntento: 0, ultimoError: motivo || '', params: params,
     service: opts.service || '', template: opts.template || '', post: opts.post || null,
     despacho: desp, posibleEnvio: !!amb, intentadoEn: amb ? Date.now() : 0
@@ -4761,6 +4849,11 @@ async function _enviarCorreoConDetalle(params, opts) {
     const err = _clasificarErrorCorreo(e);
     console.warn('Error enviando correo, se encola:', err.clase, err.status, err.texto, err.ambiguo ? '(pudo haber salido)' : '');
     _anotarMsFallo(err);
+    // No cabe: se rinde ESTE correo y nada mas. La cola sigue viva para todos los demas.
+    if (err.clase === 'tamano') {
+      _encolarCorreo(params, ((err.status || '') + ' ' + err.texto).trim(), opts, false, 'tamano');
+      return { ok: false, err: err, bloqueo: null };
+    }
     let b = null;
     if (err.clase === 'cuota' || err.clase === 'cuenta') b = _bloquearColaCorreos(err);
     _encolarCorreo(params, ((err.status || '') + ' ' + err.texto).trim(), opts, err.ambiguo);
@@ -4794,7 +4887,7 @@ async function sincronizarCorreosPendientes() {
   _sincronizandoCorreos = true;
   const ahora = Date.now();
   const quedan = [];
-  let enviados = 0, vencidos = 0, cortada = null;
+  let enviados = 0, vencidos = 0, cortada = null, grandes = 0;
   try {
   for (let i = 0; i < lista.length; i++) {
     const c = lista[i];
@@ -4830,7 +4923,11 @@ async function sincronizarCorreosPendientes() {
       c.ultimoError = ((err.status || '') + ' ' + err.texto).trim();
       // La duda solo sube. Un aviso que alguna vez pudo salir se reenvia marcado para siempre.
       if (err.ambiguo && !c.posibleEnvio) { c.posibleEnvio = true; c.intentadoEn = c.intentadoEn || ahora; }
-      if (err.clase === 'cuota' || err.clase === 'cuenta') {
+      if (err.clase === 'tamano') {
+        // ESTE correo no cabe (caso del 01-12-2026): se rinde y el ciclo SIGUE con los demas.
+        // Los params viajan congelados: reintentarlo solo repetiria el rechazo.
+        c.fallido = true; c.motivoFallo = 'tamano'; grandes++;
+      } else if (err.clase === 'cuota' || err.clase === 'cuenta') {
         // No es "no llego": es "no va a llegar por mas que insista". Se detiene TODA la cola.
         cortada = _bloquearColaCorreos(err);
         c.proximoIntento = cortada.reintentarDespues || (ahora + _CORREOS_BACKOFF_TOPE_MS);
@@ -4851,6 +4948,7 @@ async function sincronizarCorreosPendientes() {
   } finally { _sincronizandoCorreos = false; }
   if (enviados) toast(enviados + ' aviso(s) pendiente(s) enviado(s)');
   if (vencidos) toast(vencidos + ' aviso(s) no se pudieron enviar. Quedan en la barra para reintentar.');
+  if (grandes) toast(grandes + ' correo(s) no caben en un solo envío. Envíalos de nuevo desde la app: ahora salen en partes.');
   if (cortada) toast('Correo detenido: ' + _textoBloqueoCorreos(cortada));
   actualizarIndicadorPendientes();
   _reportarEstadoCorreos();
@@ -4887,7 +4985,9 @@ async function reintentarCorreosAhora() {
   // ⚠️ NO se toca `posibleEnvio` ni `intentadoEn`. Quien aprieta Reintentar esta pidiendo otra
   // ventana de 7 dias, no declarando que el aviso jamas salio: eso no lo sabe nadie. Si el aviso
   // pudo haber salido, el reenvio manual sale marcado igual que el automatico.
-  lista.forEach(function(c) { c.fallido = false; c.creadoEn = Date.now(); c.intentos = 0; c.proximoIntento = 0; });
+  // `motivoFallo` se limpia: si el correo sigue sin caber, la guardia lo vuelve a rendir sin gastar
+  // una request; si despues muere por otra causa, no puede quedar diciendo "muy grande".
+  lista.forEach(function(c) { c.fallido = false; c.motivoFallo = ''; c.creadoEn = Date.now(); c.intentos = 0; c.proximoIntento = 0; });
   _guardarCorreosPendientes(lista);
   const dudosos = lista.filter(function(c){ return c.posibleEnvio; }).length;
   toast('Reintentando ' + lista.length + ' aviso(s)...' +
@@ -12571,59 +12671,77 @@ async function _procesarEnvioHojas(hojas, emails) {
   // Este HTML viaja a un CLIENTE DE CORREO (EmailJS): el :root de la app no existe alli, asi
   // que TODO va con literales (hex, radios). Una custom property se invalidaria. check-tokens
   // invierte su regla dentro de esta zona: aqui el literal es obligatorio.
-  let itemsHtml = '';
+  // Una tarjeta por hoja, en orden: se reparten en tramos que caben (ver `_CORREOS_MAX_BYTES`).
+  const _tarjetasHoja = [];
   conPdf.forEach(function(h, i) {
     // El enlace lleva la nomenclatura de SMU ("HS - <N°> - ceco <CECO> - MP Transpaletas <Mes> <Año>"),
     // igual que Ver PDF y Compartir: crudo, al supervisor le bajaba "966-HS 574797-MP…_wc1bvf3.pdf".
     // `_urlPDFDescarga` deja intacto el link a la app.
     const verPdf = '<a href="' + _urlPDFDescarga(h.pdfUrl, _nombrePDFHoja(h)) + '" style="display:inline-block;margin-top:8px;padding:7px 16px;background:#1B3A6B;color:white;text-decoration:none;border-radius:8px;font-size:12px;font-weight:600;">Ver / Descargar hoja</a>';
-    itemsHtml +=
+    _tarjetasHoja[i] =
       '<div style="border:1px solid #e0e0e0;border-radius:8px;padding:14px 16px;margin-bottom:12px;">' +
         '<div style="font-weight:700;font-size:15px;color:#1B3A6B;">' + (i+1) + '. ' + _escHtml(h.local) + ' &mdash; ' + _escHtml(h.fecha) + '</div>' +
         '<div style="margin-top:2px;font-size:12px;color:#444;">OT #' + _escHtml(h.numero) + ' &middot; Preventivo &middot; ' + _escHtml(h.tecnico) + '</div>' +
         verPdf +
       '</div>';
   });
-  const cuerpoHtml =
-    '<p style="font-size:15px;color:#222;">Estimado/a:<br>Le compartimos <strong>' + conPdf.length + '</strong> hoja(s) de trabajo (preventivo) de <strong>EMVAL E.I.R.L.</strong>:</p>' +
-    itemsHtml;
-  // ── CSS-EXPORTADO: FIN ───────────────────────────────────────────────────────────────
   const fecha = new Date().toLocaleDateString('es-CL');
-  const locales = [];
-  conPdf.forEach(function(h){ const l = (h.local || '').trim(); if (l && locales.indexOf(l) === -1) locales.push(l); });
-  let locStr = locales.slice(0, 3).join(', ');
-  if (locales.length > 3) locStr += ', +' + (locales.length - 3);
-  const asunto = 'Hojas de trabajo · ' + locStr + ' · ' + fecha;
-  if (typeof emailjs === 'undefined') { _avisar('El servicio de correo no está disponible en este dispositivo. Recarga la app e intenta de nuevo.'); return; }
-  toast('Enviando a ' + emails.length + ' correo' + (emails.length !== 1 ? 's' : '') + '...');
-  let enviados = 0; const fallidos = []; let corte = null;
-  for (var k = 0; k < emails.length; k++) {
-    const _params = {
-      email_admin: emails[k], email: emails[k], name: 'EMVAL E.I.R.L.',
-      ot_numero: conPdf.map(function(h){ return h.numero || ''; }).join(', '),
-      local: conPdf.map(function(h){ return h.local || ''; }).join(', '),
-      fecha: fecha, tecnico: conPdf[0].tecnico || '',
-      tipo: 'Hoja de trabajo', cantidad: String(conPdf.length),
-      asunto: asunto, trabajo: cuerpoHtml, pdf_url: ''
+  // El correo de UN tramo [desde, hasta) de las hojas, sin destinatario.
+  function _correoTramoHojas(desde, hasta, parte, partes) {
+    const lote = conPdf.slice(desde, hasta);
+    const varios = partes > 1;
+    const cuerpo =
+      '<p style="font-size:15px;color:#222;">Estimado/a:<br>Le compartimos <strong>' + lote.length + '</strong> hoja(s) de trabajo (preventivo) de <strong>EMVAL E.I.R.L.</strong>' +
+        (varios ? ' (correo ' + parte + ' de ' + partes + '; son ' + conPdf.length + ' hojas en total)' : '') + ':</p>' +
+      _tarjetasHoja.slice(desde, hasta).join('');
+    const locales = [];
+    lote.forEach(function(h){ const l = (h.local || '').trim(); if (l && locales.indexOf(l) === -1) locales.push(l); });
+    let locStr = locales.slice(0, 3).join(', ');
+    if (locales.length > 3) locStr += ', +' + (locales.length - 3);
+    return {
+      email_admin: '', email: '', name: 'EMVAL E.I.R.L.',
+      ot_numero: lote.map(function(h){ return h.numero || ''; }).join(', '),
+      local: lote.map(function(h){ return h.local || ''; }).join(', '),
+      fecha: fecha, tecnico: lote[0].tecnico || '',
+      tipo: 'Hoja de trabajo', cantidad: String(lote.length),
+      asunto: 'Hojas de trabajo · ' + locStr + ' · ' + fecha + (varios ? ' · correo ' + parte + ' de ' + partes : ''),
+      trabajo: cuerpo, pdf_url: ''
     };
+  }
+  // ── CSS-EXPORTADO: FIN ───────────────────────────────────────────────────────────────
+  const _tramos = _tramosPorPeso(conPdf.length, function(d, h) {
+    return _pesoCorreo(_correoTramoHojas(d, h, 1, 1));
+  }, _CORREOS_TRAMO_BYTES);
+  const _envios = [];
+  _tramos.forEach(function(t, ti) {
+    const base = _correoTramoHojas(t[0], t[1], ti + 1, _tramos.length);
+    emails.forEach(function(em) { _envios.push(Object.assign({}, base, { email_admin: em, email: em })); });
+  });
+  if (typeof emailjs === 'undefined') { _avisar('El servicio de correo no está disponible en este dispositivo. Recarga la app e intenta de nuevo.'); return; }
+  toast('Enviando a ' + emails.length + ' correo' + (emails.length !== 1 ? 's' : '') +
+    (_tramos.length > 1 ? ' (' + conPdf.length + ' hojas, en ' + _tramos.length + ' partes)' : '') + '...');
+  let enviados = 0; const fallidos = []; let corte = null; let grande = null;
+  for (var k = 0; k < _envios.length; k++) {
+    if (k > 0) await _esperarEntreCorreos(_CORREOS_ESPACIO_MS);
     // Por la cola, igual que el aviso de OT: lo que no sale queda guardado y se reintenta solo.
     // Antes esta linea era un emailjs.send() directo y el correo se perdia con un toast.
-    const r = await _enviarCorreoConDetalle(_params, {
+    const r = await _enviarCorreoConDetalle(_envios[k], {
       service: window.EMAILJS_COT_SERVICE, template: window.EMAILJS_COT_TEMPLATE
     });
     if (r.ok) { enviados++; continue; }
-    fallidos.push(emails[k]);
+    fallidos.push(_envios[k].email_admin);
+    // No cabe ni solo: queda rendido y visible; los demas siguen (es ESE correo, no el servicio).
+    if (r.err && r.err.clase === 'tamano') { grande = r.err; continue; }
     // Si el problema es la cuenta o la cuota, seguir con los demas destinatarios solo quema
     // mas cuota y da el mismo error. Se corta y se dice POR QUE. Los que faltan NO se pierden:
     // se encolan abajo para que salgan cuando el servicio vuelva.
     if (r.bloqueo || (r.err && (r.err.clase === 'cuota' || r.err.clase === 'cuenta'))) {
       corte = r.bloqueo || _bloqueoCorreosVigente();
-      for (var kf = k + 1; kf < emails.length; kf++) {
-        const _pend = Object.assign({}, _params, { email_admin: emails[kf], email: emails[kf] });
-        _encolarCorreo(_pend, _textoBloqueoCorreos(corte), {
+      for (var kf = k + 1; kf < _envios.length; kf++) {
+        _encolarCorreo(_envios[kf], _textoBloqueoCorreos(corte), {
           service: window.EMAILJS_COT_SERVICE, template: window.EMAILJS_COT_TEMPLATE
         });
-        fallidos.push(emails[kf]);
+        fallidos.push(_envios[kf].email_admin);
       }
       break;
     }
@@ -12632,14 +12750,20 @@ async function _procesarEnvioHojas(hojas, emails) {
     document.querySelectorAll('#lista-preventivos input.prev-check').forEach(function(c){ c.checked = false; });
     actualizarSeleccionadasPrev();
   }
+  const _sinRepetir = function(l) { return l.filter(function(v, i){ return l.indexOf(v) === i; }); };
   if (corte) {
-    _avisar('No se pudo enviar: ' + _textoBloqueoCorreos(corte) + (enviados ? ' Alcanzaron a salir ' + enviados + '.' : '') +
+    _avisar('No se pudo enviar: ' + _textoBloqueoCorreos(corte) + (enviados ? ' Alcanzaron a salir ' + enviados + ' correo(s).' : '') +
       ' Las hojas quedaron guardadas y se envían solas cuando el correo vuelva.',
       { titulo: 'El correo está caído' });
+  } else if (grande) {
+    _avisar('No se envió un correo: ' + grande.texto + (enviados ? ' Los otros ' + enviados + ' correo(s) sí salieron.' : '') +
+      ' Lo ves en la barra de avisos.', { titulo: 'Un correo no cabe' });
   } else if (fallidos.length === 0) {
-    toast('✓ Enviado a ' + enviados + ' correo' + (enviados !== 1 ? 's' : '') + (sinPdf.length ? ' (' + sinPdf.length + ' sin PDF no se enviaron)' : ''));
+    toast('✓ Enviado a ' + emails.length + ' correo' + (emails.length !== 1 ? 's' : '') +
+      (_tramos.length > 1 ? ', en ' + _tramos.length + ' partes cada uno' : '') +
+      (sinPdf.length ? ' (' + sinPdf.length + ' sin PDF no se enviaron)' : ''));
   } else if (enviados > 0) {
-    toast('Enviado a ' + enviados + '; quedó pendiente ' + fallidos.join(', ') + ' — se reenvía solo');
+    toast('Salieron ' + enviados + ' de ' + _envios.length + ' correos; quedó pendiente ' + _sinRepetir(fallidos).join(', ') + ' — se reenvía solo');
   } else {
     toast('No se pudo enviar ahora. Quedó guardado y se reenvía solo al volver el correo.');
   }
@@ -13104,7 +13228,9 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
   // custom property es un error. Ojo: no escribas una en un comentario — el script no distingue
   // codigo de comentario, y este comentario ya se delato a si mismo una vez.
   let resumenTotal = 0;
-  let itemsHtml = '';
+  // Una tarjeta por cotizacion, en orden. Ya no se pegan en un solo correo: se reparten en tramos
+  // que caben (ver `_CORREOS_MAX_BYTES`, caso de las 34 cotizaciones del 01-12-2026).
+  const _tarjetas = [];
   seleccionadas.forEach(function(it, i) {
     resumenTotal += (it.total || 0);
     const servicio = (it.nombreServicio || '').trim();
@@ -13135,7 +13261,7 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
     const faltaHs = (it.otId || it.otNumero || it.otCompletadaNumero) && !it._hojaEntrega
       ? '<div style="margin-top:8px;font-size:12px;color:#7A4E00;">HS no disponible para adjuntar; revisa que la hoja tenga PDF.</div>'
       : '';
-    itemsHtml +=
+    _tarjetas[i] =
       '<div style="border:1px solid #e0e0e0;border-radius:8px;padding:14px 16px;margin-bottom:12px;">' +
         '<div style="font-weight:700;font-size:15px;color:#1B3A6B;">' + (i+1) + '. ' + (it.local||'') + ' &mdash; ' + (it.fecha||'') + '</div>' +
         (servicio ? '<div style="margin-top:4px;font-size:12px;color:#444;">Servicio: ' + servicio + '</div>' : '') +
@@ -13156,11 +13282,38 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
       '</div>'
     : '';
 
-  const cuerpoHtml =
-    '<p style="font-size:15px;color:#222;">Estimado/a:<br>Le compartimos <strong>' + seleccionadas.length + '</strong> cotización(es) de <strong>EMVAL E.I.R.L.</strong>:</p>' +
-    comentarioHtml +
-    itemsHtml +
-    '<p style="font-size:15px;font-weight:700;color:#1B3A6B;">Total general: $' + resumenTotal.toLocaleString('es-CL') + '</p>';
+  // El correo de UN tramo [desde, hasta) de las seleccionadas, sin destinatario. Con un solo tramo
+  // sale igual que siempre; con varios, cada correo dice cual es y cuantas son en total, y el
+  // total general se repite en todos: el supervisor puede leer uno sin tener los otros a mano.
+  const _fechaEnvio = new Date().toLocaleDateString('es-CL');
+  function _correoTramoCot(desde, hasta, parte, partes) {
+    const lote = seleccionadas.slice(desde, hasta);
+    let totalLote = 0;
+    lote.forEach(function(it){ totalLote += (it.total || 0); });
+    const varios = partes > 1;
+    const cuerpo =
+      '<p style="font-size:15px;color:#222;">Estimado/a:<br>Le compartimos <strong>' + lote.length + '</strong> cotización(es) de <strong>EMVAL E.I.R.L.</strong>' +
+        (varios ? ' (correo ' + parte + ' de ' + partes + '; son ' + seleccionadas.length + ' cotizaciones en total)' : '') + ':</p>' +
+      comentarioHtml +
+      _tarjetas.slice(desde, hasta).join('') +
+      (varios ? '<p style="font-size:14px;font-weight:700;color:#1B3A6B;">Total de este correo: $' + totalLote.toLocaleString('es-CL') + '</p>' : '') +
+      '<p style="font-size:15px;font-weight:700;color:#1B3A6B;">Total general' + (varios ? ' (' + seleccionadas.length + ' cotizaciones)' : '') + ': $' + resumenTotal.toLocaleString('es-CL') + '</p>';
+    return {
+      email_admin: '',
+      email: '',
+      name: 'EMVAL E.I.R.L.',
+      ot_numero: lote.map(function(it){ return it.otNumero || ''; }).join(', '),
+      local: lote.map(function(it){ return it.local; }).join(', '),
+      fecha: _fechaEnvio,
+      tecnico: lote[0].tecnico || '',
+      tipo: 'Cotizacion',
+      cantidad: String(lote.length),
+      // El asunto distingue los correos del mismo envio: sin eso, la cola los tomaria por uno solo.
+      asunto: _asuntoCotizaciones(lote) + (varios ? ' · correo ' + parte + ' de ' + partes : ''),
+      trabajo: cuerpo,
+      pdf_url: ''
+    };
+  }
   // ── CSS-EXPORTADO: FIN ───────────────────────────────────────────────────────────────
 
   // Qué documento viaja en ESTE envío. Se calcula una sola vez, fuera del bucle de
@@ -13171,51 +13324,54 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
     _loQueViaja[it.id] = { url: it.pdfUrl || '', gen: Number(it.pdfGeneradoEn || 0), total: Number(it.total || 0) };
   });
 
-  const asunto = _asuntoCotizaciones(seleccionadas);
+  // Tramos que caben en un correo, y un envio por tramo y destinatario.
+  const _tramos = _tramosPorPeso(seleccionadas.length, function(d, h) {
+    return _pesoCorreo(_correoTramoCot(d, h, 1, 1));
+  }, _CORREOS_TRAMO_BYTES);
+  const _envios = [];
+  _tramos.forEach(function(t, ti) {
+    const base = _correoTramoCot(t[0], t[1], ti + 1, _tramos.length);
+    const ids = seleccionadas.slice(t[0], t[1]).map(function(it){ return it.id; });
+    emails.forEach(function(em) {
+      // `post`: marcar la cotizacion como enviada es parte del envio, no del momento en que se
+      // apreto el boton. Viaja con el aviso para que tambien se cumpla si sale desde la cola
+      // manana — si no, la cotizacion se enviaria de verdad y seguiria figurando como pendiente.
+      // Solo las cotizaciones de ESTE tramo: si el correo 2 no sale, las suyas siguen pendientes.
+      _envios.push({
+        params: Object.assign({}, base, { email_admin: em, email: em }),
+        post: { tipo: 'cotizacion', ids: ids, emails: [em], comentario: comentario, envioEn: _envioEn, viaja: _loQueViaja }
+      });
+    });
+  });
 
   // Enviar a cada destinatario en un loop (entrega individual, robusto)
   if (typeof emailjs === 'undefined') { _avisar('El servicio de correo no está disponible en este dispositivo. Recarga la app e intenta de nuevo.'); return; }
-  toast('Enviando a ' + emails.length + ' correo' + (emails.length !== 1 ? 's' : '') + '...');
+  toast('Enviando a ' + emails.length + ' correo' + (emails.length !== 1 ? 's' : '') +
+    (_tramos.length > 1 ? ' (' + seleccionadas.length + ' cotizaciones, en ' + _tramos.length + ' partes)' : '') + '...');
   let enviados = 0;
   const fallidos = [];
   let corte = null;
-  for (var k = 0; k < emails.length; k++) {
-    const _cotParams = {
-      email_admin: emails[k],
-      email: emails[k],
-      name: 'EMVAL E.I.R.L.',
-      ot_numero: seleccionadas.map(function(it){ return it.otNumero || ''; }).join(', '),
-      local: seleccionadas.map(function(it){ return it.local; }).join(', '),
-      fecha: new Date().toLocaleDateString('es-CL'),
-      tecnico: seleccionadas[0].tecnico || '',
-      tipo: 'Cotizacion',
-      cantidad: String(seleccionadas.length),
-      asunto: asunto,
-      trabajo: cuerpoHtml,
-      pdf_url: ''
-    };
-    // `post`: marcar la cotizacion como enviada es parte del envio, no del momento en que se
-    // apreto el boton. Viaja con el aviso para que tambien se cumpla si sale desde la cola
-    // manana — si no, la cotizacion se enviaria de verdad y seguiria figurando como pendiente.
-    const _post = { tipo: 'cotizacion', ids: seleccionadas.map(function(it){ return it.id; }), emails: [emails[k]], comentario: comentario,
-                    envioEn: _envioEn, viaja: _loQueViaja };
-    const r = await _enviarCorreoConDetalle(_cotParams, {
-      service: window.EMAILJS_COT_SERVICE, template: window.EMAILJS_COT_TEMPLATE, post: _post
+  let grande = null;
+  for (var k = 0; k < _envios.length; k++) {
+    if (k > 0) await _esperarEntreCorreos(_CORREOS_ESPACIO_MS);
+    const r = await _enviarCorreoConDetalle(_envios[k].params, {
+      service: window.EMAILJS_COT_SERVICE, template: window.EMAILJS_COT_TEMPLATE, post: _envios[k].post
     });
     if (r.ok) { enviados++; continue; }
-    fallidos.push(emails[k]);
+    fallidos.push(_envios[k].params.email_admin);
+    // No cabe ni solo (una cotizacion con un texto enorme): queda rendido y visible en la barra.
+    // Los demas tramos y destinatarios siguen: es ESE correo, no el servicio.
+    if (r.err && r.err.clase === 'tamano') { grande = r.err; continue; }
     // Cuota o cuenta: insistir con el resto de los destinatarios da el mismo error y quema
     // mas cuota. Se corta y se le dice al usuario cual es el problema de verdad. Los que
     // faltaban se encolan igual: el correo se atrasa, no se pierde.
     if (r.bloqueo || (r.err && (r.err.clase === 'cuota' || r.err.clase === 'cuenta'))) {
       corte = r.bloqueo || _bloqueoCorreosVigente();
-      for (var kf = k + 1; kf < emails.length; kf++) {
-        const _pend = Object.assign({}, _cotParams, { email_admin: emails[kf], email: emails[kf] });
-        _encolarCorreo(_pend, _textoBloqueoCorreos(corte), {
-          service: window.EMAILJS_COT_SERVICE, template: window.EMAILJS_COT_TEMPLATE,
-          post: { tipo: 'cotizacion', ids: _post.ids, emails: [emails[kf]], comentario: comentario }
+      for (var kf = k + 1; kf < _envios.length; kf++) {
+        _encolarCorreo(_envios[kf].params, _textoBloqueoCorreos(corte), {
+          service: window.EMAILJS_COT_SERVICE, template: window.EMAILJS_COT_TEMPLATE, post: _envios[kf].post
         });
-        fallidos.push(emails[kf]);
+        fallidos.push(_envios[kf].params.email_admin);
       }
       break;
     }
@@ -13229,14 +13385,19 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
     await cargarCarpetas();
   }
 
+  const _sinRepetir = function(l) { return l.filter(function(v, i){ return l.indexOf(v) === i; }); };
   if (corte) {
-    _avisar('No se pudo enviar: ' + _textoBloqueoCorreos(corte) + (enviados ? ' Alcanzaron a salir ' + enviados + '.' : '') +
+    _avisar('No se pudo enviar: ' + _textoBloqueoCorreos(corte) + (enviados ? ' Alcanzaron a salir ' + enviados + ' correo(s).' : '') +
       ' Las cotizaciones quedaron guardadas y se envían solas cuando el correo vuelva.',
       { titulo: 'El correo está caído' });
+  } else if (grande) {
+    _avisar('No se envió un correo: ' + grande.texto + (enviados ? ' Los otros ' + enviados + ' correo(s) sí salieron.' : '') +
+      ' Lo ves en la barra de avisos.', { titulo: 'Un correo no cabe' });
   } else if (fallidos.length === 0) {
-    toast('✓ Enviado a ' + enviados + ' correo' + (enviados !== 1 ? 's' : ''));
+    toast('✓ Enviado a ' + emails.length + ' correo' + (emails.length !== 1 ? 's' : '') +
+      (_tramos.length > 1 ? ', en ' + _tramos.length + ' partes cada uno' : ''));
   } else if (enviados > 0) {
-    toast('Enviado a ' + enviados + '; quedó pendiente ' + fallidos.join(', ') + ' — se reenvía solo');
+    toast('Salieron ' + enviados + ' de ' + _envios.length + ' correos; quedó pendiente ' + _sinRepetir(fallidos).join(', ') + ' — se reenvía solo');
   } else {
     // Antes esta linea pasaba `e`, que solo existe dentro del catch del loop: cuando fallaban
     // TODOS los envios —el caso del 03-08— reventaba con ReferenceError y el usuario no veia
