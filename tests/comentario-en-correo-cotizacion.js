@@ -84,10 +84,14 @@ ok('no usa var(--...): el :root no viaja al correo',
 // Si sale desde la cola manana, el cuerpo ya esta armado (viaja en `trabajo`), pero el registro
 // en la cotizacion lo escribe _ejecutarPostCorreo desde `post.comentario`.
 console.log('\n  Registro del envio');
+// Desde el 01-12-2026 el envio se arma por tramos (un correo no cabe con 34 cotizaciones): cada
+// envio —tramo x destinatario— lleva su `post` armado UNA vez, y el que queda encolado tras un
+// corte usa ESE mismo objeto. Se vigilan las dos mitades: que el post lleve el comentario y que
+// el encolado no arme otro post propio (asi fue como se le podia caer el comentario).
 ok('el post directo lleva el comentario',
-  /_post = \{ tipo: 'cotizacion',.*comentario: comentario/.test(src));
+  /post: \{ tipo: 'cotizacion', ids: ids,[^}]*comentario: comentario/.test(src));
 ok('el post de los destinatarios que quedan encolados tambien lo lleva',
-  /post: \{ tipo: 'cotizacion', ids: _post\.ids[^}]*comentario: comentario/.test(src));
+  /_encolarCorreo\(_envios\[kf\]\.params,[\s\S]{0,220}post: _envios\[kf\]\.post/.test(src));
 ok('_ejecutarPostCorreo lo guarda en la cotizacion',
   /comentarioEnvio = comentario/.test(src) && /post\.comentario/.test(src));
 ok('sin comentario NO pisa el campo con vacio',

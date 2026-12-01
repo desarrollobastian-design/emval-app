@@ -205,3 +205,20 @@ Administrador · la sesión de Pedro sigue siendo la suya y cada instancia apart
 de la pantalla del PIN (medirlo con `estado.usuario` daba por buena una entrada con el PIN viejo).
 
 📍 14-11-2026: rama 8/8 OK; contra `origin/main` (`d8deeb6`) falla en 5 (no hay botón para agregar).
+
+---
+
+# `prueba-correo-grande.js` — Pedro manda 34 cotizaciones y llegan todas (01-12-2026)
+
+Pedro entra → Cotizaciones → abre la carpeta → marca las 34 → «Enviar email» a dos correos con un
+comentario. El espía de EmailJS rechaza lo que pasa de 50 KB, como publica su plan (el **texto** del
+rechazo es un supuesto: EmailJS no lo documenta). Mide que no aparezca «se acabó la cuota», que la cola
+no quede detenida, que cada destinatario reciba las 34 sin repetir en correos de ≤ 50 KB («correo N de M»,
+con el comentario), que las 34 queden marcadas como enviadas en la nube y que la cola quede vacía.
+Se sirve solo (puerto 8794): no necesita el `http.server`.
+
+```bash
+node tests/offline/preparar.js origin/main
+node tests/offline/prueba-correo-grande.js index.html    # 6 de 6, ~35 s
+node tests/offline/prueba-correo-grande.js prefix.html   # CONTRAPRUEBA: 7 fallos, el mensaje exacto de la captura
+```
