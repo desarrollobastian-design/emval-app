@@ -24,7 +24,12 @@
      export NODE_PATH="C:/Users/corex/AppData/Roaming/npm/node_modules"
      node tests/offline/preparar.js 7680ada          # index.html (rama) y prefix.html (main del 06-11)
      node tests/offline/prueba-cotizacion-sin-respuesta.js index.html
-     node tests/offline/prueba-cotizacion-sin-respuesta.js prefix.html   # CONTRAPRUEBA: debe fallar */
+     node tests/offline/prueba-cotizacion-sin-respuesta.js prefix.html   # CONTRAPRUEBA: debe fallar
+
+   Modo folio: el primer Guardar rechaza la reserva del contador. El formulario queda abierto.
+     node tests/offline/preparar.js origin/main
+     node tests/offline/prueba-cotizacion-sin-respuesta.js index.html folio
+     node tests/offline/prueba-cotizacion-sin-respuesta.js prefix.html folio   # falla contra v79 */
 
 const fs = require('fs');
 const path = require('path');
@@ -33,6 +38,8 @@ const { chromium } = require('playwright');
 const { crearNube, STUB_NUBE } = require('./nube-compartida');
 
 const ARCHIVO = process.argv[2] || 'index.html';
+// Modo folio: el contador rechaza el primer Guardar y se recupera para el segundo.
+const PROBAR_FOLIO = process.argv[3] === 'folio';
 const SITIO = path.join(__dirname, 'sitio');
 const PUERTO = 8793;
 const fallos = [];
@@ -115,13 +122,22 @@ function servir() {
     const enForm = await page.evaluate(() => (document.querySelector('.screen.active') || {}).id);
 
     // Desde aca `ordenes` no responde mas: get() de la coleccion entera se cuelga, como con datos moviles.
-    await page.evaluate(() => {
+    await page.evaluate(probarFolio => {
       window.__ordenesColgadas = 0;
+      window.__rechazarFolio = probarFolio;
+      window.__rechazosDeFolio = 0;
       const fsOrig = window.firebase.firestore;
       const envuelto = function () {
         const db = fsOrig.apply(this, arguments);
         const col0 = db.collection;
         return Object.assign({}, db, {
+          runTransaction: function(fn) {
+            if (window.__rechazarFolio) {
+              window.__rechazosDeFolio++;
+              return Promise.reject(new Error('Contador no disponible en la prueba'));
+            }
+            return db.runTransaction(fn);
+          },
           collection: function (c) {
             const col = col0.call(db, c);
             if (c !== 'ordenes') return col;
@@ -131,13 +147,34 @@ function servir() {
       };
       Object.keys(fsOrig).forEach(function (k) { envuelto[k] = fsOrig[k]; });
       window.firebase.firestore = envuelto;
-    });
+    }, PROBAR_FOLIO);
 
     await page.fill('[aria-label="Precio unitario del ítem 1"]', '75000');
     await page.fill('#cot-nombre-servicio', 'Servicio de prueba');
-    await page.evaluate(() => document.getElementById('btn-guardar-cot').click());   // el boton vive en la vista previa
-    P('… Guardar pulsado; espero 30 s (el tope real es de 25 s)');
-    await page.waitForTimeout(30000);
+    if (PROBAR_FOLIO) {
+      const guardar = async () => {
+        await page.getByRole('button', { name: 'Validar y visualizar', exact: true }).click();
+        await page.locator('#btn-guardar-cot').click();
+      };
+      await guardar();
+      await page.waitForFunction(() => window.__rechazosDeFolio >= 1 && !document.getElementById('btn-guardar-cot').disabled);
+      const estadoFallo = await page.evaluate(() => ({
+        pantalla: document.querySelector('.screen.active').id,
+        servicio: document.getElementById('cot-nombre-servicio').value,
+        aviso: window.__toasts.some(t => t.includes('pendiente de guardar'))
+      }));
+      if (nube.docs('cotizaciones').length || estadoFallo.pantalla !== 's-cotizacion' || estadoFallo.servicio !== 'Servicio de prueba' || !estadoFallo.aviso) {
+        throw new Error('El primer Guardar debe conservar el formulario sin crear una cotización sin folio');
+      }
+      await page.evaluate(() => { window.__rechazarFolio = false; });
+      await guardar();
+      await page.locator('#lista-ots-tecnico-detalle').getByText('Ya cotizadas (1)', { exact: true }).waitFor();
+      P('0) El contador rechaza, se conserva el formulario y el usuario reintenta: OK');
+    } else {
+      await page.evaluate(() => document.getElementById('btn-guardar-cot').click());
+      P('… Guardar pulsado; espero 30 s (el tope real es de 25 s)');
+      await page.waitForTimeout(30000);
+    }
 
     const r = await page.evaluate(() => ({
       pantalla: (document.querySelector('.screen.active') || {}).id,
@@ -151,11 +188,11 @@ function servir() {
       (chequear(enForm === 's-cotizacion' && nube.log.some(e => e.op === 'add' && e.col === 'cotizaciones'),
         'LINEA DE CONTROL: no se llego a guardar (pantalla ' + enForm + ')') ? 'OK' : 'FALLA'));
     P('2) Una cotizacion en la nube: ' + cots.length + ' · ' +
-      (chequear(cots.length === 1 && cots[0].datos.total === 75000, 'se esperaba 1 cotizacion de $75.000 y hay ' +
+      (chequear(cots.length === 1 && cots[0].datos.total === 75000 && /^\d+$/.test(cots[0].datos.numeroCotizacion), 'se esperaba 1 cotizacion con folio y $75.000 y hay ' +
         JSON.stringify(cots.map(c => c.datos.total))) ? 'OK' : 'FALLA'));
     P('3) Mensajes: ' + JSON.stringify(r.toasts) + ' · ' +
       (chequear(!r.toasts.some(t => /Sin respuesta/.test(t)), 'con la cotizacion guardada salio "Sin respuesta del servidor"') ? 'OK' : 'FALLA'));
-    P('4) Pantalla a los 30 s: ' + r.pantalla + ' (lecturas colgadas de ordenes: ' + r.colgadas + ') · ' +
+    P('4) Pantalla después de guardar: ' + r.pantalla + ' (lecturas colgadas de ordenes: ' + r.colgadas + ') · ' +
       (chequear(r.pantalla === 's-ots-tecnico-detalle', 'el formulario quedo abierto: un segundo Guardar duplica la cotizacion') ? 'OK' : 'FALLA'));
     P('5) La OT figura cotizada en el detalle: ' +
       (chequear(r.pantalla === 's-ots-tecnico-detalle' && !r.botonCotizar, 'la OT sigue ofreciendo "+ Cotización"') ? 'OK' : 'FALLA'));
@@ -168,6 +205,6 @@ function servir() {
 
   console.log('');
   if (fallos.length) { console.log('FALLA (' + fallos.length + '):\n' + fallos.join('\n')); process.exit(1); }
-  console.log('Todo OK: 5 de 5');
+  console.log(PROBAR_FOLIO ? 'Todo OK: 6 de 6' : 'Todo OK: 5 de 5');
   process.exit(0);
 })();
