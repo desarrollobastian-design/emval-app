@@ -6930,7 +6930,7 @@ async function _asignarNumeroCotizacion(db, cotId) {
       return { fechaCodigo: fechaCodigo, numeroCotizacion: folio, numeroProvisorio: false };
     }), 20000, 'correlativo cotizacion');
   } catch(e) {
-    // Se conserva el borrador cuando no se puede confirmar la reserva del correlativo.
+    // El formulario queda abierto mientras no se confirme la reserva del correlativo.
     console.error('No se pudo confirmar el folio de la cotización:', e);
     return sinFolio;
   }
@@ -7015,18 +7015,19 @@ async function guardarCotizacion() {
       cotData.otId = formulario.otId || null;
       cotData.otNumero = formulario.numero || '';
     }
-    // Una EDICION conserva su numero: renumerar cambiaria el folio de un documento que el
-    // supervisor quizas ya recibio. Solo una cotizacion nueva reserva correlativo.
-    const _num = (_editandoId && formulario.numeroCotizacion)
+    // Una edición conserva el folio emitido. Las cotizaciones nuevas o antiguas sin folio
+    // requieren una reserva confirmada antes de guardar el formulario.
+    const _num = (_editandoId && String(formulario.numeroCotizacion || '').trim())
       ? { fechaCodigo: formulario.fechaCodigo || _fechaCodigoHoy(),
           numeroCotizacion: formulario.numeroCotizacion, numeroProvisorio: false }
       : await _asignarNumeroCotizacion(db, _editandoId);
-    if (_editandoId && _num.numeroProvisorio) {
-      toast(_num.vinculoInvalido ? 'Revisa cuál cotización está vinculada a esta OT.' : 'No se confirmó el folio. Revisa la señal y vuelve a guardar.');
-      return;
-    }
     // Tras reservar, solo afecta al formulario desde el que se inició el guardado.
     if (cotizacionActual !== formulario || window._editandoCotizacionId !== _editandoId) return;
+    if (!String(_num.numeroCotizacion || '').trim()) {
+      toast(_num.vinculoInvalido ? 'Revisa cuál cotización está vinculada a esta OT.' :
+        'Cotización pendiente de guardar. Con señal, vuelve a Validar y visualizar, y toca Guardar.');
+      return;
+    }
     cotData.fechaCodigo = _num.fechaCodigo;
     cotData.numeroCotizacion = _num.numeroCotizacion;
     let savedDocId;
@@ -7050,24 +7051,14 @@ async function guardarCotizacion() {
     if (!formulario.esPrevia && cotData.otId) {
       try {
         const otRef = db.collection('ordenes').doc(cotData.otId);
-        if (cotData.numeroCotizacion) {
-          await _conTimeout(otRef.update({ cotizacionId: savedDocId, cotizacionNumero: cotData.numeroCotizacion }),
-            25000, 'vincular folio COT a HS');
-        } else {
-          // Un borrador nuevo puede reclamar una OT libre. Si ya tiene CT, conservar su vínculo.
-          await _conTimeout(db.runTransaction(async function(tx) {
-            const ot = await tx.get(otRef);
-            if (ot.exists && !ot.data().cotizacionId && !ot.data().cotizacionNumero) {
-              tx.update(otRef, { cotizacionId: savedDocId });
-            }
-          }), 25000, 'vincular borrador COT a HS');
-        }
+        await _conTimeout(otRef.update({ cotizacionId: savedDocId, cotizacionNumero: cotData.numeroCotizacion }),
+          25000, 'vincular folio COT a HS');
       } catch(ev) { console.warn('Cotizacion guardada, pero no se pudo vincular el folio a la HS:', ev); }
     }
-    toast(cotData.numeroCotizacion ? 'Cotización guardada' : 'Guardada sin folio. Usa Asignar folio en Cotizaciones antes de enviarla.');
+    toast('Cotización guardada');
     // Subir PDF a Cloudinary en segundo plano
     const _cotDataPDF = Object.assign({}, cotData, { id: savedDocId });
-    if (cotData.numeroCotizacion) generarPDFCotizacionGuardada(_cotDataPDF, { modoSubir: true }).then(function(pdfUrl) {
+    generarPDFCotizacionGuardada(_cotDataPDF, { modoSubir: true }).then(function(pdfUrl) {
       if (pdfUrl && savedDocId) {
         // `pdfGeneradoEn`: sello para saber despues si este PDF quedo viejo. Sin el, la unica
         // forma de saber si el documento describe la cotizacion actual era abrirlo y mirarlo.

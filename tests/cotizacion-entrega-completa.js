@@ -120,6 +120,37 @@ async function main() {
     assert.equal(docs['contadores/cot_021226'].n, 11);
   });
 
+  await medir('Guardar exige un folio y conserva los datos para reintentar', async () => {
+    let contadorDisponible = false;
+    const guardadas = [], pantallas = [], avisos = [], pdfs = [];
+    const firestore = Object.assign(() => ({ collection: () => ({ add: async datos => {
+      guardadas.push(datos);
+      return { id: 'ct1' };
+    } }) }), { FieldValue: { serverTimestamp: () => 1 } });
+    const formulario = { local: cot.local, esPrevia: true };
+    const guardar = montar(['guardarCotizacion'], 'guardarCotizacion', {
+      window: { firebase: { firestore } }, cotizacionActual: formulario, itemsCot: [{ desc: 'Revisión', qty: 1, precio: 50000 }],
+      _asignarNumeroCotizacion: async () => ({ fechaCodigo: '021226', numeroCotizacion: contadorDisponible ? '2122611' : '', numeroProvisorio: !contadorDisponible }),
+      _conTimeout: p => p, _bloquear: () => () => {}, document: { getElementById: () => ({ value: 'Prueba' }) },
+      _localSinCadena: s => s, calcTotalCot: () => ({ total: 50000 }), toast: msg => avisos.push(msg),
+      go: pantalla => pantallas.push(pantalla), cargarOTsSupervisor() {},
+      generarPDFCotizacionGuardada: async datos => { pdfs.push(datos); return ''; }, console, _esTimeout: () => false
+    });
+    await guardar();
+    assert.equal(guardadas.length, 0, 'se escribió una CT sin folio');
+    assert.equal(pdfs.length, 0);
+    assert.equal(pantallas.length, 0, 'salió del formulario antes de guardar');
+    assert.match(avisos[0], /pendiente de guardar/);
+
+    contadorDisponible = true;
+    await guardar();
+    assert.equal(guardadas.length, 1, 'el reintento debe guardar una sola CT');
+    assert.equal(guardadas[0].numeroCotizacion, '2122611');
+    assert.equal(guardadas[0].total, 50000);
+    assert.equal(guardadas[0].items[0].desc, 'Revisión');
+    assert.equal(pdfs[0].numeroCotizacion, '2122611');
+  });
+
   await medir('Cambiar de formulario durante la reserva no guarda el folio en otra cotización', async () => {
     let liberar;
     const pendiente = new Promise(resolve => { liberar = resolve; });
