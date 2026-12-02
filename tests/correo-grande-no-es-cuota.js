@@ -38,7 +38,9 @@ const codCola = extraer('const _CORREOS_KEY =', '// Reintento manual desde la ba
 const helpers = ['_fechaCortaCot', '_estadoReemisionCot', '_urlDescargaCot', '_urlPDFDescarga',
   '_nombreAdjuntoSeguro', '_urlPDFSinNombre', '_nombrePDFCot', '_nombreDocumento', '_cecoDocumento',
   '_trabajoDocumento', '_recortarPalabras', '_escaparHtmlCorreo', '_asuntoCotizaciones',
-  '_procesarEnvioCotizaciones'].map(funcion).join('\n');
+  '_procesarEnvioCotizaciones'].concat(src.includes('async function _prepararEntregaCotizaciones(')
+    ? ['_prepararEntregaCotizaciones', '_validarFoliosCotizaciones', '_asegurarPDFCotizacion', '_esPDFCompartible']
+    : []).map(funcion).join('\n');
 
 // ── EmailJS simulado ────────────────────────────────────────────────────────────────────────────
 class EmailJSResponseStatus { constructor(status, text) { this.status = status; this.text = text; } }

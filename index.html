@@ -4887,7 +4887,7 @@ async function sincronizarCorreosPendientes() {
   _sincronizandoCorreos = true;
   const ahora = Date.now();
   const quedan = [];
-  let enviados = 0, vencidos = 0, cortada = null, grandes = 0;
+  let enviados = 0, vencidos = 0, cortada = null, grandes = 0, incompletos = 0;
   try {
   for (let i = 0; i < lista.length; i++) {
     const c = lista[i];
@@ -4902,6 +4902,23 @@ async function sincronizarCorreosPendientes() {
     // Ya salio por la otra via (el cierre de la OT y esta cola mandan el mismo aviso). Se
     // descarta porque llego, no porque se rindio: el invariante sigue en pie.
     if (_yaDespachado(c.despacho)) { continue; }
+    // Un correo preparado por una versión anterior puede seguir en este teléfono. Su HTML
+    // congelado se conserva, pero requiere un nuevo envío desde Cotizaciones si le falta un PDF.
+    if (c.post && c.post.tipo === 'cotizacion' && !c.post.entregaValidada) {
+      const cuerpo = String(c.params.trabajo || '');
+      const cantidad = (c.post.ids || []).length;
+      const folios = Array.from(cuerpo.matchAll(/color:#444;">N° cotización: ([^<]+)<\/div>/g), function(m){ return m[1].trim(); });
+      const pdfsCT = (cuerpo.match(/>Descargar CT(?: \(v\. [^<]+\))?<\/a>/g) || []).length;
+      if (!cantidad || folios.includes('') || new Set(folios).size !== cantidad || folios.length !== cantidad ||
+          pdfsCT !== cantidad || cuerpo.includes('HS no disponible para adjuntar')) {
+        c.fallido = true;
+        c.motivoFallo = 'documentos';
+        c.ultimoError = 'Falta un folio o PDF. Prepara un nuevo envío desde Cotizaciones.';
+        quedan.push(c);
+        incompletos++;
+        continue;
+      }
+    }
     // Backoff: este aviso todavia esta esperando su turno. (Los encolados por la version
     // anterior no traen `proximoIntento` y se intentan de inmediato, como antes.)
     if (c.proximoIntento && ahora < c.proximoIntento) { quedan.push(c); continue; }
@@ -4949,6 +4966,7 @@ async function sincronizarCorreosPendientes() {
   if (enviados) toast(enviados + ' aviso(s) pendiente(s) enviado(s)');
   if (vencidos) toast(vencidos + ' aviso(s) no se pudieron enviar. Quedan en la barra para reintentar.');
   if (grandes) toast(grandes + ' correo(s) no caben en un solo envío. Envíalos de nuevo desde la app: ahora salen en partes.');
+  if (incompletos) toast('Hay correos con documentos pendientes. Prepara el envío desde Cotizaciones.');
   if (cortada) toast('Correo detenido: ' + _textoBloqueoCorreos(cortada));
   actualizarIndicadorPendientes();
   _reportarEstadoCorreos();
@@ -5688,15 +5706,15 @@ async function _copiarAlPortapapeles(txt) {
 async function _asegurarPDFCotizacion(cot) {
   if (!cot) return '';
   var url = cot.pdfUrl || '';
-  if (url && !_pdfCotObsoleto(cot)) return url;
+  if (_esPDFCompartible(url) && !_pdfCotObsoleto(cot)) return url;
   url = await generarPDFCotizacionGuardada(cot, { modoSubir: true });
   if (url) {
     cot.pdfUrl = url;
     cot.pdfGeneradoEn = Date.now();
     cot.pdfFormato = _PDF_COT_FORMATO;
     try {
-      window.firebase.firestore().collection('cotizaciones').doc(cot.id)
-        .update(_camposPDFCot(url))
+      _conTimeout(window.firebase.firestore().collection('cotizaciones').doc(cot.id)
+        .update(_camposPDFCot(url)), 25000, 'guardar enlace de cotizacion')
         .catch(function(e){ console.warn('pdfUrl update error (compartir):', e); });
     } catch(e) { console.warn('Firebase no disponible al guardar pdfUrl (compartir):', e); }
   }
@@ -5815,7 +5833,67 @@ function _numOTComparable(v) {
   return /^\d+$/.test(t) ? Number(t) : null;
 }
 
-async function _obtenerHojaDeCot(cot) {
+function _idRespaldoHoja(url) {
+  const visor = /^https:\/\/desarrollobastian-design\.github\.io\/emval-app\/(?:index\.html)?\?pdf=([\w-]+)$/.exec(url || '');
+  return visor ? visor[1] : '';
+}
+
+async function _publicarRespaldoHoja(ot, db, docs) {
+  if (!ot.id || ot.firmada !== true || ot.pausa || ot.enEspera || ot.estado === 'En Pausa') return '';
+  const referencia = String(ot.pdfUrl || '');
+  const visor = _idRespaldoHoja(referencia);
+  if (referencia && !visor) return '';
+  const local = _normTexto(_localCanonico(ot.local));
+  if (!local || !ot.numero) return '';
+  if (visor && !docs.some(function(doc){ return doc.id === visor; })) {
+    const exacto = await _conTimeout(db.collection('pdfs').doc(visor).get(), 25000, 'buscar respaldo exacto de la HS');
+    docs = exacto.exists ? [exacto] : [];
+  }
+  const respaldos = docs.filter(function(doc) {
+    const pdf = doc.data();
+    return (!visor || doc.id === visor) && pdf.otClientId === ot.id &&
+      String(pdf.otNumero) === String(ot.numero) && _normTexto(_localCanonico(pdf.local)) === local &&
+      (_esPDFCompartible(pdf.pdfUrlCloudinary) || /^data:application\/pdf(?:;[^;,]+)*;base64,JVBERi0/.test(pdf.pdfData || ''));
+  });
+  if (respaldos.length !== 1) return '';
+
+  const respaldo = respaldos[0];
+  const datos = respaldo.data();
+  let url = datos.pdfUrlCloudinary;
+  if (!_esPDFCompartible(url)) {
+    const fechaPDF = datos.creadoEn && datos.creadoEn.toMillis ? datos.creadoEn.toMillis() : undefined;
+    // La copia se identifica por el respaldo exacto, de modo que dos intentos usan el mismo archivo.
+    const nombre = _nombrePublicIdPDF({ otNumero: ot.numero, clientId: respaldo.id, pdfGen: ot.pdfHojaGen,
+      tipo: ot.tipo, ceco: ot.ceco || datos.ceco, fechaPDF: fechaPDF });
+    const publicId = 'emval/pdfs/' + nombre;
+    url = await _urlPDFSiYaEsta(publicId);
+    if (!url) url = await _subirPDFaCloudinary(datos.pdfData, { publicId: nombre }) || await _urlPDFSiYaEsta(publicId);
+  }
+  if (!_esPDFCompartible(url)) return '';
+
+  const otRef = db.collection('ordenes').doc(ot.id);
+  const pdfRef = db.collection('pdfs').doc(respaldo.id);
+  return _conTimeout(db.runTransaction(async function(tx) {
+    const actual = await tx.get(otRef);
+    if (!actual.exists) return '';
+    const orden = actual.data();
+    if (orden.firmada !== true || orden.pausa || orden.enEspera || orden.estado === 'En Pausa' ||
+        String(orden.numero) !== String(ot.numero) || _normTexto(_localCanonico(orden.local)) !== local ||
+        String(orden.pdfUrl || '') !== referencia || orden.pdfHojaGen !== ot.pdfHojaGen) return '';
+    if (_esPDFCompartible(orden.pdfUrlCloudinary)) return orden.pdfUrlCloudinary;
+    const copia = await tx.get(pdfRef);
+    if (!copia.exists) return '';
+    const pdf = copia.data();
+    if (pdf.pdfData !== datos.pdfData || pdf.otClientId !== ot.id || String(pdf.otNumero) !== String(orden.numero) ||
+        _normTexto(_localCanonico(pdf.local)) !== local) return '';
+    const enlace = _esPDFCompartible(pdf.pdfUrlCloudinary) ? pdf.pdfUrlCloudinary : url;
+    tx.update(otRef, { pdfUrlCloudinary: enlace });
+    if (!pdf.pdfUrlCloudinary) tx.update(pdfRef, { pdfUrlCloudinary: enlace });
+    return enlace;
+  }), 25000, 'vincular respaldo de la HS');
+}
+
+async function _obtenerHojaDeCot(cot, publicarRespaldo) {
   if (!cot || !window._firebaseReady) return null;
   /* `otCompletadaNumero` es el TERCER campo del vinculo y hasta el 17-09-2026 no lo leia nadie.
      Una previa unida a su OT por `_vincularCotizacionRealizada` nacia sin `otId` ni `otNumero`, y
@@ -5845,7 +5923,17 @@ async function _obtenerHojaDeCot(cot) {
       });
       if (cands.length === 1) ot = Object.assign({ id: cands[0].id }, cands[0].data());
     }
+    if (publicarRespaldo && ot.id) {
+      var numDeclarado = cot.otNumero || cot.otCompletadaNumero;
+      if ((numDeclarado && String(numDeclarado) !== String(ot.numero)) ||
+          _normTexto(_localCanonico(cot.local)) !== _normTexto(_localCanonico(ot.local))) return null;
+    }
     var url = _pdfDeOT(ot);
+    if (!_esPDFCompartible(url) && publicarRespaldo && ot.id && _idRespaldoHoja(ot.pdfUrl)) {
+      // El visor identifica el respaldo vigente. Una copia publicada anterior puede ser de otra versión.
+      url = await _publicarRespaldoHoja(ot, db, []);
+      if (!url) return null;
+    }
     // `_pdfDeOT` puede devolver el link a la APP (`?pdf=`), que no se adjunta: eso tambien es
     // "no hay PDF" y tiene que caer al indice `pdfs`, no cortar la busqueda.
     if (!_esPDFCompartible(url)) {
@@ -5855,6 +5943,7 @@ async function _obtenerHojaDeCot(cot) {
       if (idHS) {
         var porId = await _conTimeout(db.collection('pdfs').where('otClientId', '==', idHS).limit(10).get(), 25000, 'buscar PDF de HS');
         url = _urlHojaMasReciente(porId.docs);
+        if (!url && publicarRespaldo && ot.id === idHS) url = await _publicarRespaldoHoja(ot, db, porId.docs);
       }
       /* Tambien el numero rescatado: una hoja legacy puede vivir SOLO en el indice `pdfs` con su
          documento de `ordenes` borrado o nunca sincronizado. Ahi `ot` queda vacio y lo unico que
@@ -5874,17 +5963,21 @@ async function _obtenerHojaDeCot(cot) {
         // Los N° de OT ya colisionaron entre locales (9016, 9502): por numero solo vale la hoja
         // del MISMO local. Mandarle a SMU la HS de otro local es peor que avisar que falta.
         var locCot = _normTexto(_localCanonico(cot.local));
-        url = _urlHojaMasReciente(porNumPDF.docs.filter(function(d) {
-          return !locCot || _normTexto(_localCanonico(d.data().local)) === locCot;
-        }));
+        var idEsperado = cot.otId || ot.id || '';
+        var candidatas = porNumPDF.docs.filter(function(d) {
+          const pdf = d.data();
+          if (publicarRespaldo && (!locCot || (idEsperado && idEsperado !== pdf.otClientId))) return false;
+          return !locCot || _normTexto(_localCanonico(pdf.local)) === locCot;
+        });
+        if (publicarRespaldo && !idEsperado && new Set(candidatas.map(function(d){ return d.data().otClientId || ''; })).size > 1) return null;
+        url = _urlHojaMasReciente(candidatas);
       }
     }
     if (!_esPDFCompartible(url)) return null;
     var datos = _datosHojaConCot(ot, cot, cot.centro || '');
     return { url: url, nombre: _nombrePDFHoja(datos), datos: datos };
   } catch(e) {
-    // SILENCIO-FIRMADO: esta búsqueda es un complemento para adjuntar la HS; el PDF COT sigue
-    // siendo compartible y el correo muestra explícitamente "HS no disponible".
+    // SILENCIO-FIRMADO: la preparación avisa y detiene la entrega si se requiere HS.
     console.warn('No se pudo obtener la HS independiente:', e);
     return null;
   }
@@ -5896,14 +5989,11 @@ async function compartirCotizacion(cot) {
   if (_ocupado(clave)) return;
   var soltar = _tomar(clave);
   try {
-    if (!cot.pdfUrl || _pdfCotObsoleto(cot)) toast('Preparando el PDF...');
-    var url = await _asegurarPDFCotizacion(cot);
-    var docs = [{ url: url, nombre: _nombrePDFCot(cot) }];
-    var hoja = await _obtenerHojaDeCot(cot);
-    if (hoja) docs.push({ url: hoja.url, nombre: hoja.nombre });
-    await compartirDocumentos(docs, {
+    const lote = await _prepararEntregaCotizaciones([cot]);
+    if (!lote) return;
+    await compartirDocumentos(_documentosCotizaciones(lote), {
       titulo: _asuntoCotizaciones([cot]),
-      texto: _textoCompartirCot(cot) + (hoja ? '\n\nSe adjuntan CT y HS en archivos separados.' : '')
+      texto: _textoCompartirCot(cot) + (lote[0]._hojaEntrega ? '\n\nSe adjuntan CT y HS en archivos separados.' : '')
     });
   } finally { soltar(); }
 }
@@ -5915,23 +6005,26 @@ async function compartirCotizacionesSeleccionadas() {
   if (_ocupado('compartir-cots')) return;
   const soltar = _tomar('compartir-cots');
   try {
-    const pendientes = sel.filter(function(c){ return !c.pdfUrl || _pdfCotObsoleto(c); });
-    if (pendientes.length) toast('Preparando PDFs (' + pendientes.length + ')...');
-    const docs = [];
-    for (var i = 0; i < sel.length; i++) {
-      const url = await _asegurarPDFCotizacion(sel[i]);
-      if (url) docs.push({ url: url, nombre: _nombrePDFCot(sel[i]) });
-      const hoja = await _obtenerHojaDeCot(sel[i]);
-      if (hoja && !docs.some(function(d){ return d.url === hoja.url; })) {
-        docs.push({ url: hoja.url, nombre: hoja.nombre });
-      }
-    }
-    await compartirDocumentos(docs, {
+    const lote = await _prepararEntregaCotizaciones(sel);
+    if (!lote) return;
+    await compartirDocumentos(_documentosCotizaciones(lote), {
       titulo: _asuntoCotizaciones(sel),
       texto: sel.length === 1 ? _textoCompartirCot(sel[0])
         : sel.length + ' cotizaciones — CT y HS en archivos separados — EMVAL E.I.R.L.'
     });
   } finally { soltar(); }
+}
+
+function _documentosCotizaciones(lote) {
+  const docs = [];
+  lote.forEach(function(cot) {
+    docs.push({ url: cot.pdfUrl, nombre: _nombrePDFCot(cot) });
+    const hoja = cot._hojaEntrega;
+    if (hoja && !docs.some(function(d){ return d.url === hoja.url; })) {
+      docs.push({ url: hoja.url, nombre: hoja.nombre });
+    }
+  });
+  return docs;
 }
 
 // Compartir las HOJAS marcadas. Solo las que tienen PDF real; las demas se nombran, no se callan.
@@ -6805,33 +6898,68 @@ function _fechaCodigoHoy() {
   return String(h.getDate()).padStart(2, '0') + String(h.getMonth() + 1).padStart(2, '0') + String(h.getFullYear()).slice(2);
 }
 
-async function _asignarNumeroCotizacion(db) {
+async function _asignarNumeroCotizacion(db, cotId) {
   const fechaCodigo = _fechaCodigoHoy();
-  const ref = db.collection('contadores').doc('cot_' + fechaCodigo);
-  let correlativo;
+  const contador = db.collection('contadores').doc('cot_' + fechaCodigo);
+  const sinFolio = { fechaCodigo: fechaCodigo, numeroCotizacion: '', numeroProvisorio: true };
   try {
-    correlativo = await _conTimeout(db.runTransaction(function(tx) {
-      return tx.get(ref).then(function(d) {
-        const n = ((d.exists && d.data() && d.data().n) || 0) + 1;
-        tx.set(ref, { n: n, fechaCodigo: fechaCodigo }, { merge: true });
-        return n;
-      });
+    return await _conTimeout(db.runTransaction(async function(tx) {
+      const cotRef = cotId ? db.collection('cotizaciones').doc(cotId) : null;
+      let otRef = null;
+      if (cotRef) {
+        const actual = await tx.get(cotRef);
+        if (!actual.exists) return Object.assign({}, sinFolio, { vinculoInvalido: true });
+        const cot = actual.data();
+        if (String(cot.numeroCotizacion || '').trim()) {
+          return { fechaCodigo: cot.fechaCodigo || fechaCodigo, numeroCotizacion: cot.numeroCotizacion, numeroProvisorio: false };
+        }
+        if (cot.otId) {
+          otRef = db.collection('ordenes').doc(cot.otId);
+          const ot = await tx.get(otRef);
+          if (!ot.exists || ot.data().cotizacionId !== cotId) return Object.assign({}, sinFolio, { vinculoInvalido: true });
+        } else if (cot.otNumero || cot.otCompletadaNumero) {
+          return Object.assign({}, sinFolio, { vinculoInvalido: true });
+        }
+      }
+      const d = await tx.get(contador);
+      const n = ((d.exists && d.data().n) || 0) + 1;
+      const folio = fechaCodigo.replace(/^0/, '') + String(n).padStart(2, '0');
+      tx.set(contador, { n: n, fechaCodigo: fechaCodigo }, { merge: true });
+      if (cotRef) tx.update(cotRef, Object.assign({ numeroCotizacion: folio, fechaCodigo: fechaCodigo }, _cotPdfCaduco()));
+      if (otRef) tx.update(otRef, { cotizacionNumero: folio });
+      return { fechaCodigo: fechaCodigo, numeroCotizacion: folio, numeroProvisorio: false };
     }), 20000, 'correlativo cotizacion');
   } catch(e) {
-    // Sin contador no se puede garantizar unicidad. Se marca el numero como PROVISORIO en vez de
-    // inventar un '01' que colisiona en silencio: asi Pedro lo ve y lo corrige antes de enviar.
-    console.error('No se pudo reservar el correlativo de cotizacion:', e);
-    return { fechaCodigo: fechaCodigo, numeroCotizacion: '', numeroProvisorio: true };
+    // Se conserva el borrador cuando no se puede confirmar la reserva del correlativo.
+    console.error('No se pudo confirmar el folio de la cotización:', e);
+    return sinFolio;
   }
-  return {
-    fechaCodigo: fechaCodigo,
-    numeroCotizacion: fechaCodigo.replace(/^0/, '') + String(correlativo).padStart(2, '0'),
-    numeroProvisorio: false
-  };
+}
+
+// Regulariza un borrador sin reescribir precios. El contador, el folio y su vínculo se
+// guardan juntos, y otra pestaña que pida el folio de esa misma cotización lee el ya asignado.
+async function asignarFolioCotizacion(cot) {
+  if (!cot || !cot.id || _ocupado('folio-cot:' + cot.id)) return;
+  const soltar = _tomar('folio-cot:' + cot.id);
+  try {
+    const numero = await _asignarNumeroCotizacion(window.firebase.firestore(), cot.id);
+    if (numero.vinculoInvalido) {
+      await _avisar('Revisa cuál es la cotización vinculada a esta OT antes de asignar un folio.', { titulo: 'Revisa el vínculo de la cotización' });
+      return;
+    }
+    if (numero.numeroProvisorio) {
+      toast('No se confirmó el folio. Revisa la señal e intenta de nuevo.');
+      return;
+    }
+    toast('Folio asignado: ' + numero.numeroCotizacion);
+    await cargarCarpetas();
+  } finally { soltar(); }
 }
 
 async function guardarCotizacion() {
-  if (!cotizacionActual) return;
+  const formulario = cotizacionActual;
+  if (!formulario) return;
+  const _editandoId = window._editandoCotizacionId;
   const carpeta = document.getElementById('cot-carpeta').value.trim() || 'Sin supervisor';   // catch-all: nunca el nombre del local -> no se dispersan las carpetas
   const supervisorCarpeta = carpeta;
   const nombreServicio = document.getElementById('cot-nombre-servicio').value.trim();
@@ -6847,45 +6975,36 @@ async function guardarCotizacion() {
   const origen = window._cotizacionOrigen || 's-supervisor';
   try {
     const db = window.firebase.firestore();
-    // Una EDICION conserva su numero: renumerar cambiaria el folio de un documento que el
-    // supervisor quizas ya recibio. Solo una cotizacion nueva reserva correlativo.
-    const _editandoId = window._editandoCotizacionId;
-    const _num = (_editandoId && cotizacionActual.numeroCotizacion)
-      ? { fechaCodigo: cotizacionActual.fechaCodigo || _fechaCodigoHoy(),
-          numeroCotizacion: cotizacionActual.numeroCotizacion, numeroProvisorio: false }
-      : await _asignarNumeroCotizacion(db);
     const cotData = {
-      otId: cotizacionActual.id,
-      otNumero: cotizacionActual.numero,
-      local: cotizacionActual.local,
+      otId: formulario.id,
+      otNumero: formulario.numero,
+      local: formulario.local,
       // Local sin la cadena adelante ("S10 Chillan 2" -> "Chillan 2"), para el nombre del PDF.
       // Se DENORMALIZA aca a proposito: el catalogo de cadenas puede no estar cargado el dia que
       // se genere o se comparta el archivo, y entonces la MISMA cotizacion saldria con dos
       // nombres distintos segun por donde se abriera. El nombre de un documento no puede depender
       // de que una pantalla se haya visitado antes.
-      localCorto: _localSinCadena(cotizacionActual.local, cotizacionActual.cadena || ''),
-      centro: cotizacionActual.centroSucursal || '',
-      tecnico: cotizacionActual.tecnico,
-      fecha: cotizacionActual.fecha,
-      descripcionTrabajo: document.getElementById('cot-detalle-trabajo').value.trim() || cotizacionActual.descripcionTrabajo || '',
+      localCorto: _localSinCadena(formulario.local, formulario.cadena || ''),
+      centro: formulario.centroSucursal || '',
+      tecnico: formulario.tecnico,
+      fecha: formulario.fecha,
+      descripcionTrabajo: document.getElementById('cot-detalle-trabajo').value.trim() || formulario.descripcionTrabajo || '',
       nombreServicio: nombreServicio,
-      items: itemsCot,
+      items: itemsCot.map(function(item){ return Object.assign({}, item); }),
       subtotal: totales.subtotal,
       descuento: totales.desc,
       descuentoMonto: totales.descMonto,
       total: totales.total,
-      carpeta: carpeta,
-      fechaCodigo: _num.fechaCodigo,
-      numeroCotizacion: _num.numeroCotizacion
+      carpeta: carpeta
     };
     // Cotización previa: ciclo de estado propio, sin OT de origen, conserva branding de cadena
-    if (cotizacionActual.esPrevia) {
+    if (formulario.esPrevia) {
       cotData.tipoCot = 'previa';
-      cotData.estadoCot = cotizacionActual.estadoCot || 'Pendiente';
-      cotData.cadena = cotizacionActual.cadena || '';
-      cotData.cadenaLogo = cotizacionActual.cadenaLogo || '';
-      cotData.cadenaColor = cotizacionActual.cadenaColor || '';
-      cotData.cadenaLetra = cotizacionActual.cadenaLetra || '';
+      cotData.estadoCot = formulario.estadoCot || 'Pendiente';
+      cotData.cadena = formulario.cadena || '';
+      cotData.cadenaLogo = formulario.cadenaLogo || '';
+      cotData.cadenaColor = formulario.cadenaColor || '';
+      cotData.cadenaLetra = formulario.cadenaLetra || '';
       /* 🔴 EL VINCULO CON LA OT NO SE PISA CON VACIO. Una previa NACE sin OT —por eso esto
          escribia null/'' — pero una previa YA UNIDA a su hoja se sigue editando, y hasta el
          17-09-2026 estas dos lineas corrian tambien dentro del `update` de una edicion.
@@ -6893,14 +7012,28 @@ async function guardarCotizacion() {
          el guardado le borro el vinculo y 39 segundos despues el correo a SMU salio SIN HS y con
          la CT impresa con el campo "N OT" en blanco. Misma regla que el lado de `ordenes` en
          guardarEnFirebase: el vinculo se escribe con lo que trae el documento, nunca con vacio. */
-      cotData.otId = cotizacionActual.otId || null;
-      cotData.otNumero = cotizacionActual.numero || '';
+      cotData.otId = formulario.otId || null;
+      cotData.otNumero = formulario.numero || '';
     }
+    // Una EDICION conserva su numero: renumerar cambiaria el folio de un documento que el
+    // supervisor quizas ya recibio. Solo una cotizacion nueva reserva correlativo.
+    const _num = (_editandoId && formulario.numeroCotizacion)
+      ? { fechaCodigo: formulario.fechaCodigo || _fechaCodigoHoy(),
+          numeroCotizacion: formulario.numeroCotizacion, numeroProvisorio: false }
+      : await _asignarNumeroCotizacion(db, _editandoId);
+    if (_editandoId && _num.numeroProvisorio) {
+      toast(_num.vinculoInvalido ? 'Revisa cuál cotización está vinculada a esta OT.' : 'No se confirmó el folio. Revisa la señal y vuelve a guardar.');
+      return;
+    }
+    // Tras reservar, solo afecta al formulario desde el que se inició el guardado.
+    if (cotizacionActual !== formulario || window._editandoCotizacionId !== _editandoId) return;
+    cotData.fechaCodigo = _num.fechaCodigo;
+    cotData.numeroCotizacion = _num.numeroCotizacion;
     let savedDocId;
-    const editId = window._editandoCotizacionId;
+    const editId = _editandoId;
     if (editId) {
       await _conTimeout(db.collection('cotizaciones').doc(editId).update(cotData), 25000, 'update cotizacion');
-      window._editandoCotizacionId = null;
+      if (cotizacionActual === formulario && window._editandoCotizacionId === editId) window._editandoCotizacionId = null;
       savedDocId = editId;
     } else {
       /* `creadoEn` es la fecha de NACIMIENTO del documento: solo se escribe al crearlo. Hasta el
@@ -6914,18 +7047,27 @@ async function guardarCotizacion() {
     guardada = true;
     // La HS necesita llevar el folio de su COT. Guardarlo tambien en la OT evita depender de
     // haber abierto antes la pantalla de cotizaciones para nombrar/compartir ambos archivos.
-    if (!cotizacionActual.esPrevia && cotData.otId) {
+    if (!formulario.esPrevia && cotData.otId) {
       try {
-        await _conTimeout(db.collection('ordenes').doc(cotData.otId).update({
-          cotizacionId: savedDocId,
-          cotizacionNumero: cotData.numeroCotizacion || ''
-        }), 25000, 'vincular folio COT a HS');
+        const otRef = db.collection('ordenes').doc(cotData.otId);
+        if (cotData.numeroCotizacion) {
+          await _conTimeout(otRef.update({ cotizacionId: savedDocId, cotizacionNumero: cotData.numeroCotizacion }),
+            25000, 'vincular folio COT a HS');
+        } else {
+          // Un borrador nuevo puede reclamar una OT libre. Si ya tiene CT, conservar su vínculo.
+          await _conTimeout(db.runTransaction(async function(tx) {
+            const ot = await tx.get(otRef);
+            if (ot.exists && !ot.data().cotizacionId && !ot.data().cotizacionNumero) {
+              tx.update(otRef, { cotizacionId: savedDocId });
+            }
+          }), 25000, 'vincular borrador COT a HS');
+        }
       } catch(ev) { console.warn('Cotizacion guardada, pero no se pudo vincular el folio a la HS:', ev); }
     }
-    toast('Cotización guardada');
+    toast(cotData.numeroCotizacion ? 'Cotización guardada' : 'Guardada sin folio. Usa Asignar folio en Cotizaciones antes de enviarla.');
     // Subir PDF a Cloudinary en segundo plano
     const _cotDataPDF = Object.assign({}, cotData, { id: savedDocId });
-    generarPDFCotizacionGuardada(_cotDataPDF, { modoSubir: true }).then(function(pdfUrl) {
+    if (cotData.numeroCotizacion) generarPDFCotizacionGuardada(_cotDataPDF, { modoSubir: true }).then(function(pdfUrl) {
       if (pdfUrl && savedDocId) {
         // `pdfGeneradoEn`: sello para saber despues si este PDF quedo viejo. Sin el, la unica
         // forma de saber si el documento describe la cotizacion actual era abrirlo y mirarlo.
@@ -6933,6 +7075,7 @@ async function guardarCotizacion() {
           .catch(function(e){ console.warn('Error guardando pdfUrl:', e); });
       }
     }).catch(function(e){ console.warn('Error generando PDF para subir:', e); });
+    if (cotizacionActual !== formulario) return;
     // Volver segun el origen
     if (origen === 's-ots-tecnico-detalle' && window._cotizacionTecnicoActivo) {
       const nombreTec = window._cotizacionTecnicoActivo;
@@ -6942,7 +7085,6 @@ async function guardarCotizacion() {
          Administrador lee "Sin respuesta del servidor" con la cotizacion ya guardada. Lo que cambia al cotizar —que
          la OT quede "ya cotizada"— lo resuelve verOTsTecnico leyendo `cotizaciones`, no `ordenes`. */
       const previo = window._grupoTecnicoActivo;
-      toast('Cotización guardada');
       if (previo && previo.nombre === nombreTec && previo.grupo) {
         await verOTsTecnico(nombreTec, previo.grupo);
       } else {
@@ -6950,16 +7092,13 @@ async function guardarCotizacion() {
         cargarOTsTecnicos();
       }
     } else if (origen === 's-preventivos') {
-      toast('Cotización guardada');
       go('s-preventivos');
       cargarPreventivos();
     } else if (origen === 's-carpetas') {
       window._modoCotPrevia = false;
-      toast('Cotización guardada');
       go('s-carpetas');
       cargarCarpetas();
     } else {
-      toast('Cotización guardada');
       go('s-supervisor');
       cargarOTsSupervisor();
     }
@@ -7277,6 +7416,13 @@ function _renderItemsCotizacion(items, contenido, mostrarSupervisor) {
     btnsRow.appendChild(btnPdf);
     btnsRow.appendChild(btnShare);
     btnsRow.appendChild(btnEdit);
+    if (!String(it.numeroCotizacion || '').trim()) {
+      const btnFolio = document.createElement('button');
+      btnFolio.textContent = 'Asignar folio';
+      btnFolio.style.cssText = btnEdit.style.cssText;
+      btnFolio.onclick = function() { asignarFolioCotizacion(it); };
+      btnsRow.appendChild(btnFolio);
+    }
     if (it.tipoCot === 'previa' && it.estadoCot === 'Pendiente') {
       const btnAcept = document.createElement('button');
       btnAcept.textContent = 'Aceptar → crear OT';
@@ -7333,6 +7479,8 @@ async function cargarCarpetas() {
         localCorto: d.localCorto || '',
         carpeta: d.carpeta || '', supervisor: d.supervisor || '',
         pdfUrl: d.pdfUrl || '', pdfGeneradoEn: d.pdfGeneradoEn || 0,
+        contenidoActualizadoEn: d.contenidoActualizadoEn || 0,
+        pdfEnviadoGen: d.pdfEnviadoGen || 0, enviadoEn: d.enviadoEn || 0,
         pdfFormato: d.pdfFormato || 1, enviado: d.enviado || false,
         tipoCot: d.tipoCot || '', estadoCot: d.estadoCot || '',
         tecnicoAsignado: d.tecnicoAsignado || '', otEnEsperaNumero: d.otEnEsperaNumero || '',
@@ -9301,7 +9449,7 @@ async function agregarFotosAlPDF(doc) {
 function _nombreArchivoPDF(snap) {
   const s = snap || estado;
   const MESES = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
-  const now = new Date();
+  const now = s.fechaPDF ? new Date(s.fechaPDF) : new Date();
   if (s.tipo === 'preventivo') {
     const ceco = (s.ceco || '').toString().trim();
     return ceco + '-HS ' + (s.otNumero || '') + '-MP Transpaletas ' + MESES[now.getMonth()] + ' ' + now.getFullYear() + '.pdf';
@@ -12851,39 +12999,50 @@ function _prepararComentarioCot(visible) {
   _contarComentarioCot();
 }
 
+async function _validarFoliosCotizaciones(cotizaciones) {
+  const vistos = new Set(), repetidos = new Set(), faltan = [];
+  cotizaciones.forEach(function(cot) {
+    const folio = String(cot.numeroCotizacion || '').trim();
+    if (!folio) faltan.push((cot.local || '?') + ' · ' + (cot.fecha || ''));
+    else if (vistos.has(folio)) repetidos.add(folio);
+    else vistos.add(folio);
+  });
+  if (!faltan.length && !repetidos.size) return true;
+  const problemas = [];
+  if (faltan.length) problemas.push('Usa Asignar folio en cada cotización sin número:\n· ' + faltan.join('\n· '));
+  if (repetidos.size) problemas.push('Revisa los folios repetidos en la selección: ' + Array.from(repetidos).join(', ') + '.');
+  await _avisar(problemas.join('\n\n'), { titulo: 'Revisa los folios antes de enviar o compartir' });
+  return false;
+}
+
+async function _prepararEntregaCotizaciones(seleccionadas) {
+  const lote = seleccionadas.map(function(cot){ return Object.assign({}, cot); });
+  if (!lote.length || !await _validarFoliosCotizaciones(lote)) return null;
+  toast('Revisando los documentos de la selección…');
+  const faltan = [];
+  for (const cot of lote) {
+    // La previa aún no ejecutada puede salir por sí sola. Un trabajo ya cotizado necesita la HS.
+    const requiereHoja = cot.otId || cot.otNumero || cot.otCompletadaNumero || cot.estadoCot === 'Realizada';
+    cot._hojaEntrega = requiereHoja ? await _obtenerHojaDeCot(cot, true) : null;
+    if (requiereHoja && !cot._hojaEntrega) {
+      faltan.push((cot.local || '?') + ' · CT ' + cot.numeroCotizacion + ' · falta el PDF de la HS');
+      continue;
+    }
+    let url;
+    try { url = await _asegurarPDFCotizacion(cot); }
+    catch(e) { console.warn('No se pudo preparar el PDF de la cotización:', e); }
+    if (!_esPDFCompartible(url)) faltan.push((cot.local || '?') + ' · CT ' + cot.numeroCotizacion + ' · falta el PDF de la cotización');
+  }
+  if (!faltan.length) return lote;
+  await _avisar('Revisa la señal o la hoja vinculada y vuelve a intentar.\n\n· ' + faltan.join('\n· '),
+    { titulo: 'Envío detenido por documentos pendientes' });
+  return null;
+}
+
 async function enviarCotizacionesSeleccionadas() {
   const seleccionadas = obtenerCotizacionesSeleccionadas();
   if (seleccionadas.length === 0) { toast('Selecciona al menos una cotización'); return; }
-
-  /* VERIFICACION DEL FOLIO ANTES DE ENVIAR. El numero repetido no se descubrio en la app: lo
-     vio el CLIENTE en su correo, semanas despues, cuando 39 cotizaciones ya habian salido a los
-     supervisores de SMU con el mismo 13072601. Un numero es un folio: si dos documentos lo
-     comparten, el supervisor no puede referirse a uno solo. Se revisa aca, que es el ultimo
-     punto antes de que salga de la empresa. */
-  const _sinNumero = seleccionadas.filter(function(c){ return !String(c.numeroCotizacion || '').trim(); });
-  const _vistos = {}, _repetidos = {};
-  seleccionadas.forEach(function(c){
-    const n = String(c.numeroCotizacion || '').trim();
-    if (!n) return;
-    if (_vistos[n]) _repetidos[n] = (_repetidos[n] || [_vistos[n]]).concat([c]);
-    else _vistos[n] = c;
-  });
-  const _numsRepetidos = Object.keys(_repetidos);
-  if (_sinNumero.length || _numsRepetidos.length) {
-    let msg = '';
-    if (_numsRepetidos.length) {
-      msg += 'Hay cotizaciones que comparten el mismo N°. Si se envían así, el supervisor no puede distinguirlas:\n\n' +
-        _numsRepetidos.map(function(n){
-          return '· N° ' + n + ' → ' + _repetidos[n].map(function(c){ return (c.local || '?'); }).join(', ');
-        }).join('\n') + '\n\n';
-    }
-    if (_sinNumero.length) {
-      msg += 'Y estas quedaron SIN número (no se pudo reservar el correlativo al guardarlas):\n\n' +
-        _sinNumero.map(function(c){ return '· ' + (c.local || '?') + ' · ' + (c.fecha || ''); }).join('\n') + '\n\n';
-    }
-    msg += '¿Enviar de todas formas?';
-    if (!await _confirmar(msg, { titulo: 'Revisa el N° de cotización', okTexto: 'Enviar igual', peligro: true })) return;
-  }
+  if (!await _validarFoliosCotizaciones(seleccionadas)) return;
 
   _cotsParaEnviar = seleccionadas;
   _envioModo = 'cot';
@@ -13191,32 +13350,8 @@ function _asuntoCotizaciones(seleccionadas) {
 // en el cuerpo del correo y queda guardado en la cotización. Es opcional.
 async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
   comentario = (comentario || '').trim();
-  // Se regenera si NO hay PDF o si el que hay quedo viejo. Este es el ultimo punto antes de que
-  // el documento salga de la empresa: la #597587 mando por correo un PDF 28 dias mas antiguo que
-  // el trabajo que describia, y llego hasta SMU.
-  const sinUrl = seleccionadas.filter(function(it){ return !it.pdfUrl || _pdfCotObsoleto(it); });
-  if (sinUrl.length > 0) {
-    toast('Preparando PDFs (' + sinUrl.length + ')...');
-    for (var si = 0; si < sinUrl.length; si++) {
-      try {
-        const url = await generarPDFCotizacionGuardada(sinUrl[si], { modoSubir: true });
-        if (url) {
-          sinUrl[si].pdfUrl = url;
-          sinUrl[si].pdfGeneradoEn = Date.now();
-          sinUrl[si].pdfFormato = _PDF_COT_FORMATO;
-          window.firebase.firestore().collection('cotizaciones').doc(sinUrl[si].id).update(_camposPDFCot(url))
-            .catch(function(e){ console.warn('pdfUrl update error:', e); });
-        }
-      } catch(e) { console.warn('Error generando PDF para', sinUrl[si].id, e); }
-    }
-  }
-
-  // Resolver las HS antes de armar el correo: desde este cambio el PDF de cotizacion ya no las
-  // lleva como pagina 2. Cuando el trabajo existe, el destinatario recibe dos enlaces/archivos
-  // claramente separados; una previa aun no ejecutada conserva solo su COT.
-  for (var hi = 0; hi < seleccionadas.length; hi++) {
-    seleccionadas[hi]._hojaEntrega = await _obtenerHojaDeCot(seleccionadas[hi]);
-  }
+  seleccionadas = await _prepararEntregaCotizaciones(seleccionadas);
+  if (!seleccionadas) return;
 
   // ── CSS-EXPORTADO: INICIO ────────────────────────────────────────────────────────────
   // Este HTML viaja a un CLIENTE DE CORREO (EmailJS). Alli el :root de la app no existe.
@@ -13256,11 +13391,6 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
     const verHs = it._hojaEntrega
       ? '<a href="' + _urlPDFDescarga(it._hojaEntrega.url, it._hojaEntrega.nombre) + '" style="display:inline-block;margin-top:8px;padding:7px 16px;background:#27785F;color:white;text-decoration:none;border-radius:8px;font-size:12px;font-weight:600;">Descargar HS</a>'
       : '';
-    // `otCompletadaNumero` cuenta: una cotizacion que declara trabajo ejecutado tiene hoja. Sin
-    // esto, el correo del 17-09-2026 salio sin HS y SIN avisar, como si fuera un presupuesto.
-    const faltaHs = (it.otId || it.otNumero || it.otCompletadaNumero) && !it._hojaEntrega
-      ? '<div style="margin-top:8px;font-size:12px;color:#7A4E00;">HS no disponible para adjuntar; revisa que la hoja tenga PDF.</div>'
-      : '';
     _tarjetas[i] =
       '<div style="border:1px solid #e0e0e0;border-radius:8px;padding:14px 16px;margin-bottom:12px;">' +
         '<div style="font-weight:700;font-size:15px;color:#1B3A6B;">' + (i+1) + '. ' + (it.local||'') + ' &mdash; ' + (it.fecha||'') + '</div>' +
@@ -13269,7 +13399,7 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
         (trabajo ? '<div style="margin-top:2px;font-size:12px;color:#444;">Trabajo: ' + trabajo + '</div>' : '') +
         '<div style="margin-top:2px;font-size:12px;color:#444;">Total: ' + total + '</div>' +
         avisoVersion +
-        verPdf + verHs + faltaHs +
+        verPdf + verHs +
       '</div>';
   });
 
@@ -13339,7 +13469,7 @@ async function _procesarEnvioCotizaciones(seleccionadas, emails, comentario) {
       // Solo las cotizaciones de ESTE tramo: si el correo 2 no sale, las suyas siguen pendientes.
       _envios.push({
         params: Object.assign({}, base, { email_admin: em, email: em }),
-        post: { tipo: 'cotizacion', ids: ids, emails: [em], comentario: comentario, envioEn: _envioEn, viaja: _loQueViaja }
+        post: { tipo: 'cotizacion', ids: ids, emails: [em], comentario: comentario, envioEn: _envioEn, viaja: _loQueViaja, entregaValidada: true }
       });
     });
   });
@@ -17193,7 +17323,7 @@ async function _subirPDFaCloudinary(pdfDataUri, datos) {
        ⚠️ Borde abierto: `_nombreArchivoPDF` toma el mes de `new Date()` al SUBIR, no al cerrar —
        una hoja cerrada el ultimo dia del mes y sincronizada al siguiente queda con un public_id
        distinto del que guardo el rescate (`_urlPDFSiYaEsta`). */
-    formData.append('public_id', _nombrePublicIdPDF({ otNumero: datos.numero, clientId: datos.clientId, pdfGen: 1, tipo: datos.tipo, ceco: datos.ceco, cotizacionNumero: datos.cotizacionNumero, descripcionTrabajo: datos.descripcionTrabajo }));
+    formData.append('public_id', datos.publicId || _nombrePublicIdPDF({ otNumero: datos.numero, clientId: datos.clientId, pdfGen: 1, tipo: datos.tipo, ceco: datos.ceco, cotizacionNumero: datos.cotizacionNumero, descripcionTrabajo: datos.descripcionTrabajo }));
     const resp = await _fetchConTimeout('https://api.cloudinary.com/v1_1/' + CLOUDINARY.cloudName + '/raw/upload', { method: 'POST', body: formData }, 30000);
     const data = await resp.json();
     return data.secure_url || null;

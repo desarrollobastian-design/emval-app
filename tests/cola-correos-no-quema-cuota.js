@@ -248,7 +248,8 @@ function chequear(ok, detalle) { if (!ok) fallos.push('  ✗ ' + detalle); }
     const COT = { service: 'service_xm6dmxl', template: 'template_63rsw4i',
                   post: { tipo: 'cotizacion', ids: ['cot_abc'], emails: ['czapatap@smu.cl'] } };
     const params = { email_admin: 'czapatap@smu.cl', ot_numero: '597587',
-                     asunto: 'Cotización · UNIMARC CARRERA · 05-08-2026', trabajo: '<p>...</p>' };
+                     asunto: 'Cotización · UNIMARC CARRERA · 05-08-2026',
+                     trabajo: '<div style="margin-top:2px;font-size:12px;color:#444;">N° cotización: 5082601</div><a href="https://ejemplo.cl/ct.pdf">Descargar CT</a>' };
     const ok = await ctx.api.enviar(params, COT);
     chequear(ok === false, 'el primer envio debia fallar (sin señal)');
     chequear(ctx.api.cola().length === 1, 'la cotizacion se perdio: no quedo en la cola');
@@ -264,6 +265,21 @@ function chequear(ok, detalle) { if (!ok) fallos.push('  ✗ ' + detalle); }
     chequear(ctx.api.cola().length === 0, 'la cotizacion no salio de la cola tras enviarse');
     chequear(ctx.updates().length === 1 && ctx.updates()[0].id === 'cot_abc',
       'la cotizacion salio desde la cola pero quedo marcada como NO enviada');
+  }
+
+  // Un envío antiguo contiene un aviso de HS ausente. Reintentar no debe despacharlo ni borrarlo.
+  {
+    const ctx = montar(req => (req === 1 ? ERR_RED : null));
+    const opts = { post: { tipo: 'cotizacion', ids: ['ct_sin_hs'], emails: ['destino@ejemplo.cl'] } };
+    const params = { email_admin: 'destino@ejemplo.cl', asunto: 'Cotización de prueba',
+      trabajo: '<div style="margin-top:2px;font-size:12px;color:#444;">N° cotización: 2122601</div>' +
+        '<a href="https://ejemplo.cl/ct.pdf">Descargar CT</a>HS no disponible para adjuntar' };
+    await ctx.api.enviar(params, opts);
+    ctx.avanzar(2 * 60 * 1000);
+    await ctx.api.sincronizar();
+    chequear(ctx.despachos().length === 1, 'el correo incompleto consumió otro envío');
+    chequear(ctx.api.cola().length === 1 && ctx.api.cola()[0].motivoFallo === 'documentos',
+      'el correo incompleto no quedó conservado con aviso para volver a prepararlo');
   }
 
   // ── 9. Reenvio manual que SI sale: no puede quedar un duplicado esperando en la cola ─────────

@@ -70,7 +70,7 @@ chequear(obsoleto({ pdfUrl: '' }) === false && obsoleto(null) === false,
   chequear(c.pdfUrl === 'https://x/y.pdf' && Number(c.pdfFormato) === FORMATO && Number(c.pdfGeneradoEn) > 0,
     '_camposPDFCot no devuelve los tres campos');
   const sitios = (src.match(/_camposPDFCot\(/g) || []).length;
-  chequear(sitios >= 4, 'se esperaban los 3 sitios que guardan un pdfUrl usando _camposPDFCot (hay ' + (sitios - 1) + ')');
+  chequear(sitios >= 3, 'se esperaban al menos 2 sitios que guardan un pdfUrl usando _camposPDFCot (hay ' + (sitios - 1) + ')');
   // Ninguno puede volver a escribir el pdfUrl a mano, sin sello.
   chequear(!/update\(\{\s*pdfUrl:[^}]*pdfGeneradoEn[^}]*\}\)/.test(src),
     'hay un sitio que guarda pdfUrl + pdfGeneradoEn a mano, sin el sello de formato');

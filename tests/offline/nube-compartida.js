@@ -113,7 +113,12 @@ const STUB_NUBE = `(function(){
           commit: function(){ return ops.reduce(function(p, f){ return p.then(f); }, Promise.resolve()); }
         };
       },
-      runTransaction: function(){ return Promise.resolve(1); },
+      runTransaction: async function(fn) {
+        var lote = fs().batch();
+        var resultado = await fn({ get: function(ref){ return ref.get(); }, set: lote.set, update: lote.update });
+        await lote.commit();
+        return resultado;
+      },
       enablePersistence: function(){ return Promise.resolve(); } };
   };
   fs.FieldValue = {

@@ -146,7 +146,9 @@ console.log('Compartir tiene que mandar el PDF\n');
   const i = src.indexOf('async function compartirCotizacion(');
   chequear(i > 0, 'no se encontro compartirCotizacion en index.html');
   const bloque = i > 0 ? src.slice(i, i + 900) : '';
-  const regenera = /_asegurarPDFCotizacion\s*\(/.test(bloque);
+  const prepara = src.match(/\nasync function _prepararEntregaCotizaciones\([^]*?\n}/);
+  const regenera = /_asegurarPDFCotizacion\s*\(/.test(bloque) ||
+    (/_prepararEntregaCotizaciones\s*\(/.test(bloque) && !!prepara && /_asegurarPDFCotizacion\s*\(/.test(prepara[0]));
   console.log('4) Compartir cotización: ' + (regenera ? 'regenera el PDF viejo antes de mandarlo ✓' : 'puede mandar un PDF viejo ✗'));
   chequear(regenera, 'compartirCotizacion no pasa por _asegurarPDFCotizacion');
 

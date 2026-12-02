@@ -34,13 +34,16 @@ check(formato >= 4, 'los PDF combinados existentes no se regeneraran (formato ' 
 console.log('2) Cotizaciones antiguas se regeneran: formato ' + formato + (formato >= 4 ? ' ✓' : ' ✗'));
 
 const compartir = cuerpo('async function compartirCotizacion(');
-check(/_obtenerHojaDeCot\(cot\)/.test(compartir), 'Compartir cotizacion no busca su HS');
-check(/compartirDocumentos\(docs/.test(compartir), 'Compartir sigue entregando un solo PDF combinado');
+const prepara = cuerpo('async function _prepararEntregaCotizaciones(');
+const buscaHS = /_obtenerHojaDeCot\(cot\)/.test(compartir) ||
+  (/_prepararEntregaCotizaciones/.test(compartir) && /_obtenerHojaDeCot\(cot, true\)/.test(prepara));
+check(buscaHS, 'Compartir cotizacion no busca su HS');
+check(/compartirDocumentos\((?:docs|_documentosCotizaciones)/.test(compartir), 'Compartir sigue entregando un solo PDF combinado');
 const enviar = cuerpo('async function _procesarEnvioCotizaciones(');
 check(/Descargar CT/.test(enviar) && /Descargar HS/.test(enviar),
   'el correo no ofrece COT y HS como enlaces separados');
 console.log('3) Compartir y correo entregan dos documentos: ' +
-  (/_obtenerHojaDeCot\(cot\)/.test(compartir) && /Descargar HS/.test(enviar) ? '✓' : '✗'));
+  (buscaHS && /Descargar HS/.test(enviar) ? '✓' : '✗'));
 
 const guardar = cuerpo('async function guardarCotizacion(');
 check(/cotizacionNumero:\s*cotData\.numeroCotizacion/.test(guardar),
