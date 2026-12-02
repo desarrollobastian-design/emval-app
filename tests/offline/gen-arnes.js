@@ -110,7 +110,18 @@ function __coleccion(nombre) {
 var __firestore = function() {
   return {
     collection: __coleccion,
-    runTransaction: function(fn) { return __promesaNube('transaction', 1); },
+    runTransaction: function(fn) {
+      return __promesaNube('transaction').then(async function(){
+        var ops = [];
+        var resultado = await fn({
+          get: function(ref){ return ref.get(); },
+          set: function(ref, d, opts){ ops.push(function(){ return ref.set(d, opts); }); },
+          update: function(ref, d){ ops.push(function(){ return ref.update(d); }); }
+        });
+        for (const op of ops) await op();
+        return resultado;
+      });
+    },
     enablePersistence: function(){ return Promise.resolve(); }
   };
 };

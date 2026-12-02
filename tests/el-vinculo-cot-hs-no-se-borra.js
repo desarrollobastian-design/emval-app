@@ -512,15 +512,13 @@ async function bloqueResto() {
       '"Adjuntar previa" pudo haber dejado antes');
   console.log('10) El cierre de una previa aceptada deja el vinculo completo: ' + (ok10 ? 'OK' : 'FALLA'));
 
-  // --- 11 · el correo no se calla que falta la HS -------------------------------------
-  //     No se puede ejecutar: es una plantilla HTML armada dentro del bucle de envio. Se
-  //     vigila la CONDICION, que es lo unico que decide si el aviso se dibuja o no.
+  // --- 11 · la COT que declara una HS sigue contando aunque solo traiga el folio legacy ---
   const envio = cuerpo('async function _procesarEnvioCotizaciones(');
-  const ok11 = check(/const faltaHs = \(it\.otId \|\| it\.otNumero \|\| it\.otCompletadaNumero\)/.test(envio),
-    '11) el aviso "HS no disponible" solo se dibuja si la cotizacion declara otId u otNumero: con ' +
-    'el vinculo borrado la guardia se apaga justo cuando hace falta y el correo sale sin HS y sin ' +
-    'decirlo, como si fuera un presupuesto. Es el patron del caso 484304.');
-  console.log('11) El correo avisa si la HS no viajo: ' + (ok11 ? 'OK' : 'FALLA'));
+  const prepara = cuerpo('async function _prepararEntregaCotizaciones(');
+  const ok11 = check(/const faltaHs = \(it\.otId \|\| it\.otNumero \|\| it\.otCompletadaNumero\)/.test(envio) ||
+    (/_prepararEntregaCotizaciones/.test(envio) && /requiereHoja = cot\.otId \|\| cot\.otNumero \|\| cot\.otCompletadaNumero/.test(prepara)),
+    '11) una cotizacion con otCompletadaNumero se esta tratando como presupuesto sin HS');
+  console.log('11) Se reconoce el requisito de HS incluso con el vínculo legacy: ' + (ok11 ? 'OK' : 'FALLA'));
 
   // --- 12 · entrar a cotizar una OT cancela la edicion abierta -------------------------
   const abrir = cuerpo('async function abrirCotizacion(');
