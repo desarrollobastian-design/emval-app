@@ -8719,6 +8719,18 @@ function _renderListaUsuarios(docs) {
   // Sin boton Supervisor separado - Pedro Arce (Administrador) tiene acceso al panel
 }
 
+/* Por qué la lista de personal quedó vacía, dicho como es (AGENTS.md §3, regla 11).
+   03-12-2026: en un navegador que App Check rechazó (HTTP 403 al canjear el token de reCAPTCHA),
+   Firestore responde `permission-denied` aunque haya internet, y la app decía «Sin conexión»: mandaba
+   a buscar señal a quien ya la tenía. Sin red, o con otro error de red, sigue diciendo «Sin conexión». */
+function _motivoSinUsuarios(e) {
+  const code = String((e && e.code) || '');
+  if (navigator.onLine !== false && /permission-denied/.test(code)) {
+    return 'Este teléfono no pasó la verificación de seguridad del servidor. Cierra la app por completo y ábrela de nuevo. Si sigue igual, avisa al administrador.';
+  }
+  return 'Sin conexión. Abre la app con internet al menos una vez.';
+}
+
 async function cargarUsuariosApp(_intento) {
   _intento = _intento || 0;
   // CACHE-FIRST: pintar de inmediato desde el cache, sin depender de navigator.onLine
@@ -8747,10 +8759,10 @@ async function cargarUsuariosApp(_intento) {
     _renderListaUsuarios(docs);
   } catch(e) {
     // Sin señal real: nos quedamos con lo que ya pintamos del cache.
-    console.warn('Usuarios: sin conexion, usando cache.', e && e.message);
+    console.warn('Usuarios: no se pudo refrescar, usando cache.', e && (e.code || e.message));
     if (!hayCache) {
       const lista = document.getElementById('lista-usuarios');
-      if (lista) lista.innerHTML = '<p style="font-size:12px;color:var(--texto3);text-align:center;padding:20px;">Sin conexión. Abre la app con internet al menos una vez.</p>';
+      if (lista) lista.innerHTML = '<p style="font-size:12px;color:var(--texto3);text-align:center;padding:20px;">' + _escHtml(_motivoSinUsuarios(e)) + '</p>';
     }
   }
 }
