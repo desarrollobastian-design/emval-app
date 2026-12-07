@@ -2337,6 +2337,38 @@ const SIN_SENAL_VENCIDO = 'Sin señal: pasaron más de 14 días sin entrar con s
 const SIN_SENAL_TRAS_FALLOS = 'Sin señal: hubo 5 PIN equivocados en este teléfono. Entra con señal.';
 const SIN_SENAL_PRIVILEGIADO = 'Sin señal no se puede entrar como administrador o supervisor. Entra con señal.';
 const AUTH_MS_INICIO = 15000;
+/* CON SEÑAL NO SE DICE «SIN SEÑAL» (07-12-2026, audio y captura de Pedro: «me dice que estoy sin señal
+   y estoy con 5G»). Antes todo lo que no era un rechazo de Firebase salia como «sin señal». Medido con el
+   SDK real 9.23.0 (config falsa, servicios interceptados): Auth pide el token de App Check ANTES de cada
+   pedido, y si el script de reCAPTCHA no carga o el canje no responde, signInWithEmailAndPassword se
+   cuelga sin llegar al servidor, y sigue colgado en esa carga de la pagina; un corte en el pedido mismo
+   da auth/network-request-failed al instante. Cada causa tiene su texto (regla 11; cabe en el toast de
+   9 s) y una referencia corta para CorexOn: con la captura se sabe cual fue. */
+const AUTH_REINTENTO_RED_MS = 1500;   // un corte al instante (cambio de antena 4G/5G) se reintenta una vez
+const _FALLO_ENTRADA = {
+  'app-check': 'La verificación de seguridad no respondió. Cierra la app por completo y ábrela de nuevo. (ref: app-check)',
+  'sin-sdk': 'No cargó la entrada en este teléfono. Cierra la app por completo y ábrela de nuevo. (ref: sin-sdk)',
+  'red-cortada': 'Se cortó la conexión con el servidor. Vuelve a intentar en unos segundos. (ref: red)',
+  'sin-respuesta': 'El servidor no respondió a tiempo. Puede ser la señal: vuelve a intentar. (ref: timeout)',
+};
+function _textoFalloEntrada(d) {
+  const t = _FALLO_ENTRADA[d && d.causa];
+  if (t) return t;
+  return 'El servidor respondió con un error. Vuelve a intentar; si sigue, avisa a CorexOn. (ref: ' +
+    String((d && d.code) || 'sin código').slice(0, 30) + ')';
+}
+// ¿App Check alcanza a entregar su token? Se pregunta junto con el inicio de sesion (no suma espera):
+// si al vencer el plazo sigue sin respuesta, lo que se colgo fue App Check, no la red de Auth.
+function _sondaAppCheck() {
+  const s = { listo: !window._appCheckActivo };
+  if (s.listo) return s;
+  try {
+    const ac = (window.firebase && typeof window.firebase.appCheck === 'function') ? window.firebase.appCheck() : null;
+    if (!ac || typeof ac.getToken !== 'function') { s.listo = true; return s; }
+    Promise.resolve(ac.getToken(false)).then(function(){ s.listo = true; }, function(){ s.listo = true; });
+  } catch (e) { s.listo = true; }
+  return s;
+}
 const _FICHAS = {};          // nombre -> { uid, correo, cargo } (del directorio)
 let pinActual = '';
 let _pinTimer = null;   // la validacion del PIN agendada al cuarto digito (ver validarPin)
@@ -2467,30 +2499,51 @@ function _limpiarFallos(uid) {
 // 'no-activada' | 'sin-red'. Un timeout es 'sin-red': no saber no es un rechazo (regla 3 de AGENTS.md).
 // 'otra-cuenta': Firebase entro, pero con un UID que no es el de la ficha (Codex P1-2): se sale.
 // 'no-activada': el proyecto no acepta la entrada (_AUTH_SIN_CONFIGURAR); no cuenta como fallo.
-async function _iniciarSesionFirebase(correo, clave, uidEsperado) {
+// `detalle` (opcional): en un 'sin-red' recibe { causa, code } para el mensaje (lo pasa quien llama:
+// nada global, regla 2). causa: 'sin-senal' (el telefono dice que no tiene red), 'app-check', 'sin-sdk',
+// 'red-cortada', 'sin-respuesta' o 'error' (otro codigo de Firebase: va en `code`).
+async function _iniciarSesionFirebase(correo, clave, uidEsperado, detalle) {
+  const d = detalle || {};
   let a = _authFirebase();
   if (!a && await _cargarSdkAuth()) a = _authFirebase();
-  if (!a) return 'sin-red';
-  const intento = a.signInWithEmailAndPassword(correo, clave);
-  try {
-    const r = await _conTimeout(intento, AUTH_MS_INICIO, 'iniciar sesión');
-    const uid = (r && r.user && r.user.uid) || (a.currentUser && a.currentUser.uid) || '';
-    if (uidEsperado && uid !== uidEsperado) {
-      try { await a.signOut(); } catch (e) {}
-      return 'otra-cuenta';
+  if (!a) { d.causa = navigator.onLine === false ? 'sin-senal' : 'sin-sdk'; return 'sin-red'; }
+  const sonda = _sondaAppCheck();
+  const t0 = Date.now();
+  for (let vuelta = 0; ; vuelta++) {
+    const intento = a.signInWithEmailAndPassword(correo, clave);
+    try {
+      // El plazo es uno solo para los dos intentos: el reintento no estira la espera de quien entra.
+      const r = await _conTimeout(intento, Math.max(0, AUTH_MS_INICIO - (Date.now() - t0)), 'iniciar sesión');
+      const uid = (r && r.user && r.user.uid) || (a.currentUser && a.currentUser.uid) || '';
+      if (uidEsperado && uid !== uidEsperado) {
+        try { await a.signOut(); } catch (e) {}
+        return 'otra-cuenta';
+      }
+      return 'ok';
+    } catch (e) {
+      const c = (e && e.code) || '';
+      if (c === 'auth/wrong-password' || c === 'auth/invalid-credential' || c === 'auth/invalid-login-credentials' ||
+          c === 'auth/user-not-found' || c === 'auth/invalid-email') return 'rechazada';
+      if (c === 'auth/too-many-requests') return 'bloqueada';
+      if (c === 'auth/user-disabled') return 'desactivada';
+      if (_AUTH_SIN_CONFIGURAR.indexOf(c) >= 0) return 'no-activada';
+      // La conexion se corto al instante con el telefono en linea: una vez mas, dentro del mismo plazo.
+      if (c === 'auth/network-request-failed' && navigator.onLine !== false && vuelta === 0 &&
+          Date.now() - t0 + AUTH_REINTENTO_RED_MS < AUTH_MS_INICIO) {
+        await new Promise(function(res){ setTimeout(res, AUTH_REINTENTO_RED_MS); });
+        continue;
+      }
+      // Revision final de Codex (P1-2): tras un timeout, la respuesta de Firebase puede llegar DESPUES
+      // y dejar abierta una sesion que nadie reviso. Si llega, se revisa ahi (_sesionTardia).
+      intento.then(function(r){ _sesionTardia(r, uidEsperado); }, function(){});
+      d.code = c;
+      if (navigator.onLine === false) d.causa = 'sin-senal';
+      else if (!sonda.listo) d.causa = 'app-check';
+      else if (c === 'auth/network-request-failed') d.causa = 'red-cortada';
+      else if (!c && e && typeof e.message === 'string' && e.message.indexOf('timeout') === 0) d.causa = 'sin-respuesta';
+      else { d.causa = 'error'; if (!c) d.code = String((e && e.message) || ''); }
+      return 'sin-red';
     }
-    return 'ok';
-  } catch (e) {
-    const c = (e && e.code) || '';
-    if (c === 'auth/wrong-password' || c === 'auth/invalid-credential' || c === 'auth/invalid-login-credentials' ||
-        c === 'auth/user-not-found' || c === 'auth/invalid-email') return 'rechazada';
-    if (c === 'auth/too-many-requests') return 'bloqueada';
-    if (c === 'auth/user-disabled') return 'desactivada';
-    if (_AUTH_SIN_CONFIGURAR.indexOf(c) >= 0) return 'no-activada';
-    // Revision final de Codex (P1-2): tras un timeout, la respuesta de Firebase puede llegar DESPUES
-    // y dejar abierta una sesion que nadie reviso. Si llega, se revisa ahi (_sesionTardia).
-    intento.then(function(r){ _sesionTardia(r, uidEsperado); }, function(){});
-    return 'sin-red';
   }
 }
 // Una respuesta de inicio de sesion que llego despues de darla por perdida. Se queda solo si es de
@@ -2523,7 +2576,8 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
   const claveFb = esClave ? String(secreto) : _claveFirebaseDePin(secreto);
   const incorrecto = esClave ? 'Contraseña incorrecta, intenta de nuevo' : 'PIN incorrecto, intenta de nuevo';
   const correo = f.correo || _correoDeCuenta(f.uid);
-  const r = await _iniciarSesionFirebase(correo, claveFb, f.uid);
+  const det = {};
+  const r = await _iniciarSesionFirebase(correo, claveFb, f.uid, det);
   if (r === 'ok') {
     _limpiarFallos(f.uid);
     if (privilegiado) _borrarVerificador(f.uid); else await _guardarVerificador(f.uid, claveFb);
@@ -2537,8 +2591,9 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
   if (r === 'desactivada') return { ok: false, msg: ACCESO_DESACTIVADO };
   if (r === 'otra-cuenta') return { ok: false, msg: 'No se pudo comprobar tu cuenta. Avísale a CorexOn.' };
   if (r === 'no-activada') return { ok: false, msg: ENTRADA_NO_ACTIVADA };
-  // Sin señal. Administrador y Supervisor no entran sin señal: no hay verificador suyo en el telefono.
-  if (privilegiado) return { ok: false, msg: SIN_SENAL_PRIVILEGIADO };
+  // Sin señal, o sin respuesta. Administrador y Supervisor no entran sin Firebase: no hay verificador
+  // suyo en el telefono. «Sin señal» se dice solo si el telefono dice que no tiene red (07-12-2026).
+  if (privilegiado) return { ok: false, msg: det.causa === 'sin-senal' ? SIN_SENAL_PRIVILEGIADO : _textoFalloEntrada(det) };
   const v = await _verificarLocal(f.uid, claveFb);
   if (v === true) {
     _limpiarFallos(f.uid);
@@ -2554,6 +2609,8 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
     return { ok: true, sinSenal: true };
   }
   if (v === false) { _registrarFallo(f.uid); return { ok: false, msg: incorrecto }; }
+  // Con el telefono en linea el problema no es la señal: se dice lo que paso (07-12-2026).
+  if (det.causa !== 'sin-senal') return { ok: false, msg: _textoFalloEntrada(det) };
   if (v === 'vencido') return { ok: false, msg: SIN_SENAL_VENCIDO };
   if (v === 'fallos') return { ok: false, msg: SIN_SENAL_TRAS_FALLOS };
   return { ok: false, msg: PRIMERA_VEZ_CON_SENAL };
@@ -2662,9 +2719,13 @@ async function verificarPasswordAdmin() {
   });
   if (pass === null) return false;   // cancelado; `null` no es lo mismo que ''
   // Sin verificador en el telefono (es privilegiado): la confirma Firebase, con señal.
-  const r = await _iniciarSesionFirebase(f.correo || _correoDeCuenta(f.uid), pass, f.uid);
+  const det = {};
+  const r = await _iniciarSesionFirebase(f.correo || _correoDeCuenta(f.uid), pass, f.uid, det);
   if (r === 'ok') { _limpiarFallos(f.uid); return true; }
-  if (r === 'sin-red') { toast('Sin señal no se puede confirmar. Intenta con señal.'); return false; }
+  if (r === 'sin-red') {
+    toast(det.causa === 'sin-senal' ? 'Sin señal no se puede confirmar. Intenta con señal.' : _textoFalloEntrada(det));
+    return false;
+  }
   if (r === 'bloqueada') { toast('Demasiados intentos seguidos. Espera unos minutos.'); return false; }
   if (r === 'no-activada') { toast(ENTRADA_NO_ACTIVADA); return false; }
   if (r === 'desactivada') { toast(ACCESO_DESACTIVADO); return false; }

@@ -183,11 +183,13 @@ const memVerif = t => { const o = {}; clavesVerif(t).forEach(k => { o[k] = t.mem
   t.modo.codigo = null; const r8 = await api._entrarConCuenta('Nadie Prueba', '1234', false);
   t.modo.cuelga = true; const t0 = Date.now(); const r9 = await api._entrarConCuenta('Beto Prueba', '7305', false); const ms = Date.now() - t0; t.modo.cuelga = false;
   console.log('5) Rechazos      → bloqueo, desactivada, fuera del directorio, timeout (' + ms + ' ms): ' +
-    [!r6.ok && /intentos/.test(r6.msg), !r7.ok && r7.msg === api.ACCESO_DESACTIVADO, !r8.ok, !r9.ok && r9.msg === api.PRIMERA_VEZ_CON_SENAL && ms < 5000].map(x => x ? '✓' : '✗').join(' '));
+    [!r6.ok && /intentos/.test(r6.msg), !r7.ok && r7.msg === api.ACCESO_DESACTIVADO, !r8.ok, !r9.ok && /no respondió a tiempo/.test(r9.msg) && ms < 5000].map(x => x ? '✓' : '✗').join(' '));
   chequear(!r6.ok && /intentos/.test(r6.msg), 'con demasiados intentos no se explica la causa');
   chequear(!r7.ok && r7.msg === api.ACCESO_DESACTIVADO, 'una cuenta desactivada entra o no dice por que');
   chequear(!r8.ok && r8.msg === api.ACCESO_DESACTIVADO, 'alguien fuera del directorio entra');
-  chequear(!r9.ok && r9.msg === api.PRIMERA_VEZ_CON_SENAL && ms < 5000, 'un timeout no se trata como "sin señal" (o se cuelga)');
+  // 🔄 07-12-2026: antes se exigia PRIMERA_VEZ_CON_SENAL («Sin señal: la primera vez…») con el telefono
+  // EN LINEA. Ese era el error que vio Pedro con 5G: ahora dice la causa (tests/con-senal-no-dice-sin-senal.js).
+  chequear(!r9.ok && /no respondió a tiempo/.test(r9.msg) && ms < 5000, 'un timeout con el telefono en linea no dice la causa (o se cuelga): «' + r9.msg + '»');
 
   // 6. Sin el SDK de Auth: sin señal el verificador; con señal se recarga
   const memAna = memVerif(t);
