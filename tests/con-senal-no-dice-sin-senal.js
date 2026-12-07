@@ -26,8 +26,11 @@
    13. (Revisor, obs. 3) Tecnico en linea con el verificador vencido (14 dias) o borrado (5 PIN): el aviso
        dice eso, ademas de que el servidor no respondio.
    14. (Revisor, obs. 6) Un error sin codigo no se atribuye al servidor.
+   15. (Revisor, 2a vuelta) Piso de 3 s del segundo intento cuando la pausa se atrasa.
+   16. (Revisor, 2a vuelta) Verificador vencido y error del servidor: no dice «no hubo respuesta».
 
-   Contraprueba: contra el codigo anterior al arreglo (ce4c41e) fallan todos menos el 7 y el 9.
+   Contraprueba (medida el 07-12): contra ce4c41e (antes del arreglo) fallan todos menos el 7 y el 9; contra
+   073a921, del 12 al 15; contra 0e24ee0 y 2728ac6 (produccion v82), el 16.
 
    Uso:  node tests/con-senal-no-dice-sin-senal.js index.html
    Sale 0 si todo se cumple; 1 si no. */
@@ -76,11 +79,12 @@ function montar(op) {
       if (f === 'cuelga') return new Promise(() => {});
       if (f && f.indexOf('auth/') === 0) return Promise.reject(Object.assign(new Error('x'), { code: f }));
       if (f === 'sin-codigo') return Promise.reject(new TypeError('algo raro'));
-      if (cuentas[correo] !== undefined && cuentas[correo] === clave) {
-        actual = { uid: correo.split('@')[0] };
-        return Promise.resolve({ user: actual });
-      }
-      return Promise.reject(Object.assign(new Error('x'), { code: 'auth/invalid-credential' }));
+      const responder = () => {
+        if (cuentas[correo] !== undefined && cuentas[correo] === clave) { actual = { uid: correo.split('@')[0] }; return { user: actual }; }
+        throw Object.assign(new Error('x'), { code: 'auth/invalid-credential' });
+      };
+      if (f === 'lento') return new Promise(res => setTimeout(res, 200)).then(responder);   // responde bien, en 200 ms
+      return Promise.resolve().then(responder);
     }
   };
   const appCheck = { getToken() { return op.appCheckColgado ? new Promise(() => {}) : Promise.resolve({ token: 'tok' }); } };
@@ -97,11 +101,18 @@ function montar(op) {
     ' SIN_SENAL_PRIVILEGIADO, PRIMERA_VEZ_CON_SENAL,' +
     ' textos: typeof _FALLO_ENTRADA !== "undefined" ? _FALLO_ENTRADA : {},' +
     ' textoDe: typeof _textoFalloEntrada === "function" ? _textoFalloEntrada : function(){ return ""; } };';
-  const api = new Function('window', 'localStorage', 'toast', '_pedirTexto', 'estado', 'document', 'navigator',
+  // Sin internet de verdad: `fetch` y `sessionStorage` falsos (la recuperacion de la entrada los usa).
+  const sesion = {};
+  const sessionStorage = { getItem: k => (k in sesion ? sesion[k] : null), setItem: (k, v) => { sesion[k] = String(v); } };
+  const fetch = () => Promise.resolve({ ok: true });
+  // pausaLenta: la pausa del reintento (50 ms en la prueba) dura 700 ms, mas que el plazo entero
+  // (la app paso a segundo plano). Lo que mide: el piso de 3 s del segundo intento (revisor, obs. 6).
+  const st = op.pausaLenta ? (fn, ms, ...a) => setTimeout(fn, ms === 50 ? 700 : ms, ...a) : setTimeout;
+  const api = new Function('setTimeout', 'fetch', 'sessionStorage', 'window', 'localStorage', 'toast', '_pedirTexto', 'estado', 'document', 'navigator',
     '_obtenerOTsPendientes', 'cargarOTsPausadas', '_cargarCorreosPendientes', '_leerEnlacesPDFPendientes',
     '_leerCierresPausadaPendientes', '_leerBajasPendientes', 'guardarBorradorOTActual', 'go',
     'sincronizarOTsPendientes', 'sincronizarEnlacesPDFPendientes', codigo)(
-    window, localStorage, m => toasts.push(m), async () => respuestaPedir, estado, document, navigator,
+    st, fetch, sessionStorage, window, localStorage, m => toasts.push(m), async () => respuestaPedir, estado, document, navigator,
     async () => [], () => [], () => [], () => [], () => [], () => [], () => {}, () => {}, () => {}, () => {});
   api.FICHAS['Ana Prueba'] = { uid: 'u_ana', correo: api._correoDeCuenta('u_ana'), cargo: 'Tecnico en terreno' };
   api.FICHAS['Beto Prueba'] = { uid: 'u_beto', correo: api._correoDeCuenta('u_beto'), cargo: 'Tecnico en terreno' };
@@ -210,7 +221,8 @@ const linea = (n, txt, ok) => console.log((n + ')').padEnd(4) + txt + ' ' + (ok 
     t1.api.textoDe({ causa: 'error', code: largo }, 'vencido'), t1.api.textoDe({ causa: 'app-check' }, 'vencido'),
     t1.api.textoDe({ causa: 'error', code: largo }, 'fallos'), t1.api.textoDe({ causa: 'recaptcha' }, 'fallos')]);
   const largos = textos.filter(x => x.length > TOAST_CABE);
-  const ok11 = textos.length >= 5 && !largos.length;
+  // Control: cada texto dice su ref (contra la base vienen vacios y el tramo no puede pasar en blanco).
+  const ok11 = textos.length >= 5 && !largos.length && textos.every(x => /\(ref: [^)]+\)/.test(x));
   linea(11, textos.length + ' mensajes, el más largo de ' + Math.max(0, ...textos.map(x => x.length)) + ' caracteres (caben ' + TOAST_CABE + ')', ok11);
   chequear(ok11, 'faltan mensajes o alguno no cabe en el toast de 9 s: ' + largos.join(' | '));
 
@@ -234,6 +246,22 @@ const linea = (n, txt, ok) => console.log((n + ')').padEnd(4) + txt + ' ' + (ok 
   const ok14 = !r14.ok && /inesperado/.test(r14.msg || '') && !/servidor respondió/.test(r14.msg) && /algo raro/.test(r14.msg);
   linea(14, 'Error sin código → «' + r14.msg + '»', ok14);
   chequear(ok14, 'un error sin codigo se atribuye al servidor o no lleva referencia («' + r14.msg + '»)');
+
+  // 15. (Revisor, 2a vuelta, problema 4) Piso de 3 s: si la pausa del reintento se atrasa mas que el plazo
+  // entero, el segundo intento igual tiene 3 s, y uno que responde bien en 200 ms entra.
+  const t15 = montar({ pausaLenta: true }); t15.modo.fallas = ['auth/network-request-failed', 'lento'];
+  const c15 = await cronometro(() => t15.api._entrarConCuenta('Pedro Prueba', CLAVE_PEDRO, true));
+  const ok15 = c15.r.ok === true && t15.modo.intentos === 2;
+  linea(15, 'Pausa atrasada (700 ms > plazo de ' + PLAZO_MS + ') → ' + (c15.r.ok ? 'entra' : 'NO ENTRA «' + c15.r.msg + '»') + ' en ' + t15.modo.intentos + ' intentos, ' + c15.ms + ' ms', ok15);
+  chequear(ok15, 'con la pausa del reintento atrasada, el segundo intento no tiene su piso de 3 s y una respuesta buena se pierde');
+
+  // 16. (Revisor, 2a vuelta, problema 5) Tecnico con verificador vencido y el servidor SI respondio (con un
+  // error): no se dice «no hubo respuesta», y la ref no se corta antes de los 20 caracteres.
+  const t16 = montar();
+  const r16 = t16.api.textoDe({ causa: 'error', code: 'auth/internal-error' }, 'vencido');
+  const ok16 = !/No hubo respuesta/.test(r16) && /\(ref: auth\/internal-error\)/.test(r16) && r16.length <= TOAST_CABE;
+  linea(16, 'Verificador vencido y error del servidor → «' + r16 + '» (' + r16.length + ')', ok16);
+  chequear(ok16, 'con el verificador vencido y un error del servidor, el aviso dice que no hubo respuesta o corta la ref');
 
   terminar();
 })().catch(e => { console.error('FALLA — la prueba se cayo:', e && e.message); process.exit(1); });

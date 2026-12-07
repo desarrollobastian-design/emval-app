@@ -10,10 +10,15 @@
      C canje-cuelga : reCAPTCHA carga pero el canje de App Check no responde          -> COLGADO a los 20 s, 0 pedidos a Auth
      D canje-403    : App Check rechaza el canje (403)                                -> Auth sigue, error de clave en ms
      E red-cortada  : Identity Toolkit corta la conexion                              -> auth/network-request-failed en ms
+     F recuperacion : reCAPTCHA falla la 1a vez; a los 3 s se corre _recargarRecaptcha DE index.html
+                      (la funcion real de la app)                                     -> 'ok' y el signIn colgado TERMINA
    Uso:
      export NODE_PATH="C:/Users/corex/AppData/Roaming/npm/node_modules"
      node tests/offline/medir-sdk-app-check.js */
 const { chromium } = require('playwright');
+const path = require('path');
+const fsApp = require('fs');
+const mRecargar = fsApp.readFileSync(path.join(__dirname, '..', '..', 'index.html'), 'utf8').match(/function _recargarRecaptcha\(ms\) \{[\s\S]*?\n\}/);
 
 const ORIGEN = 'https://desarrollobastian-design.github.io';
 const HTML = `<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>
@@ -49,7 +54,7 @@ async function escenario(browser, nombre, op) {
     if (u.startsWith('https://www.gstatic.com/firebasejs/9.23.0/')) return route.continue();   // el SDK real
     if (u.startsWith('https://www.google.com/recaptcha/enterprise.js')) {
       vistos.recaptcha++;
-      if (op.rcNoCarga) return route.abort('failed');
+      if (op.rcNoCarga || (op.rcFallaPrimera && vistos.recaptcha === 1)) return route.abort('failed');
       return route.fulfill({ status: 200, contentType: 'application/javascript', body: FAKE_RC });
     }
     if (u.includes('content-firebaseappcheck.googleapis.com')) {
@@ -70,7 +75,19 @@ async function escenario(browser, nombre, op) {
   });
   await page.goto(ORIGEN + '/probe.html');
   await page.waitForFunction(() => typeof window.__probar === 'function');
-  const r = await page.evaluate(ms => window.__probar(ms), 20000);
+  let r;
+  if (op.recuperar) {
+    if (!mRecargar) throw new Error('no se encontro _recargarRecaptcha en index.html');
+    await page.addScriptTag({ content: mRecargar[0] + '\nwindow.__recargar = _recargarRecaptcha;' });
+    r = await page.evaluate(async () => {
+      const t0 = Date.now();
+      const p = firebase.auth().signInWithEmailAndPassword('nadie@probe-falso.invalid', 'x').then(() => 'ok', e => e && e.code);
+      await new Promise(res => setTimeout(res, 3000));
+      const rec = await window.__recargar(8000);
+      const fin = await Promise.race([p, new Promise(res => setTimeout(() => res('SIGUE COLGADO'), 10000))]);
+      return { recuperacion: rec, signIn: fin, ms: Date.now() - t0 };
+    });
+  } else r = await page.evaluate(ms => window.__probar(ms), 20000);
   console.log(nombre.padEnd(14) + ' -> ' + JSON.stringify(r) + '  | pedidos: reCAPTCHA ' + vistos.recaptcha +
     ', canje App Check ' + vistos.canje + ', Identity Toolkit ' + vistos.identitytoolkit + (vistos.fuga.length ? ', OTROS bloqueados: ' + vistos.fuga.join(' ') : ''));
   await ctx.close();
@@ -85,5 +102,6 @@ async function escenario(browser, nombre, op) {
   await escenario(browser, 'C canje-cuelga', { canjeCuelga: true });
   await escenario(browser, 'D canje-403', { canje403: true });
   await escenario(browser, 'E red-cortada', { redCortada: true });
+  await escenario(browser, 'F recuperacion', { rcFallaPrimera: true, recuperar: true });
   await browser.close();
 })().catch(e => { console.error('FALLO LA REPRODUCCION:', e); process.exit(1); });

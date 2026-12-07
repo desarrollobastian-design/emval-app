@@ -12,6 +12,8 @@
         que la verificacion de seguridad no respondio y que cierre y abra la app; no «sin señal».
         ← aca falla la version anterior: decia «Sin señal no se puede entrar como administrador».
      4. Sin señal de verdad (el telefono sin red): sigue diciendo «Sin señal…».
+     5. (Recuperacion automatica, 07-12) App Check colgado y no se puede destrabar en la pagina: la app se
+        recarga SOLA, vuelve a la pantalla de Pedro con el aviso, y con la verificacion sana Pedro entra.
 
    Usa la nube falsa de nube-compartida.js y el Auth falso de stub-auth.js: no toca Firebase.
    Uso:
@@ -83,6 +85,8 @@ async function entrarPedro(page, esperaMs) {
   const ctx = await browser.newContext({ viewport: { width: 412, height: 915 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
   await nube.conectar(ctx);
   await ctx.route('**/api.cloudinary.com/**', r => r.abort());
+  // La sonda de internet de la recuperacion (HEAD a gstatic) responde aca: la prueba no sale a internet.
+  await ctx.route('**/firebase-auth-compat.js?sonda=*', r => r.fulfill({ status: 200, body: '' }));
   const page = await ctx.newPage();
   page.on('pageerror', e => P('  [error en el telefono]', String(e).slice(0, 200)));
 
@@ -106,6 +110,8 @@ async function entrarPedro(page, esperaMs) {
     window._appCheckActivo = true;
     window.firebase.appCheck = function(){ return { getToken: function(){ return new Promise(function(){}); } }; };
     window.__AUTH_CUELGA = true;
+    // Ya se recargo hace un momento: la recuperacion no vuelve a recargar y el aviso dice la causa.
+    try { sessionStorage.setItem('emval_recarga_entrada', JSON.stringify({ nombre: 'Pedro Arce', en: Date.now(), vuelto: true })); } catch (e) {}
   });
   const r3 = await entrarPedro(page, 25000);
   await page.screenshot({ path: path.join(__dirname, 'entrar-con-senal-' + ETIQUETA + '.png') });
@@ -128,6 +134,39 @@ async function entrarPedro(page, esperaMs) {
   P('4) Sin señal      → «' + r4.aviso + '» ' + (ok4 ? '✓' : '✗'));
   chequear(ok4, 'sin señal de verdad no se dice «Sin señal…» (dice «' + r4.aviso + '»)');
   await ctx.setOffline(false);
+
+  // 5. Recuperacion: se recarga sola y vuelve a la pantalla de Pedro
+  await volverALista(page);
+  await page.evaluate(() => { try { sessionStorage.removeItem('emval_recarga_entrada'); } catch (e) {} });
+  await page.evaluate(() => {
+    window._appCheckActivo = true;
+    window.firebase.appCheck = function(){ return { getToken: function(){ return new Promise(function(){}); } }; };
+    window.__AUTH_CUELGA = true;
+  });
+  const recargo = page.waitForEvent('load', { timeout: 40000 }).then(() => true, () => false);
+  await entrarPedro(page, 25000);
+  const huboRecarga = await recargo;
+  // Tras la recarga el sitio de prueba trae su stub propio (NELSON PRUEBA): se reconecta la nube de esta
+  // prueba, como haria Firebase real al leer `directorio`. La app reintenta volver a Pedro hasta 10 s.
+  if (huboRecarga) await page.evaluate(STUB_NUBE).then(() => page.evaluate(() => { cargarUsuariosApp(); }));
+  await page.waitForTimeout(2500);
+  const r5 = await page.evaluate(() => ({ pantalla: (document.querySelector('.screen.active') || {}).id,
+    quien: (document.getElementById('pin-nombre-display') || {}).textContent || '',
+    aviso: (function(){ const e = document.getElementById('admin-pass-error'); return e && e.style.display !== 'none' ? e.textContent.trim() : ''; })(),
+    marca: (function(){ try { return sessionStorage.getItem('emval_recarga_entrada'); } catch (e) { return 'ERR'; } })(),
+    fichas: (typeof _FICHAS !== 'undefined') ? Object.keys(_FICHAS) : 'NO', firebase: typeof window.firebase, items: document.querySelectorAll('.usuario-item').length }));
+  if (process.env.DIAG) P('   [diag] ' + JSON.stringify(r5));
+  await page.screenshot({ path: path.join(__dirname, 'entrar-tras-recarga-' + ETIQUETA + '.png') });
+  const ok5a = huboRecarga && r5.pantalla === 's-pin' && /Pedro Arce/.test(r5.quien) && /Se recargó la app/.test(r5.aviso);
+  P('5) Recuperación   → ' + (huboRecarga ? 'se recargó sola' : 'NO SE RECARGÓ') + ', vuelve a: ' + r5.pantalla + ' / ' + r5.quien + ' · «' + r5.aviso + '» ' + (ok5a ? '✓' : '✗'));
+  chequear(ok5a, 'con App Check colgado la app no se recarga sola o no vuelve a la pantalla de Pedro con el aviso');
+  // Tras la recarga la verificacion esta sana (App Check y Auth ya no estan colgados): Pedro entra.
+  await page.fill('#admin-pass-input', CLAVE_PRUEBA);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (document.querySelector('.screen.active') || {}).id === 's-supervisor', null, { timeout: 8000 }).catch(() => {});
+  const p5 = await page.evaluate(() => (document.querySelector('.screen.active') || {}).id);
+  P('   y con la verificación sana, Pedro ' + (p5 === 's-supervisor' ? 'entra al panel ✓' : 'NO ENTRA (' + p5 + ') ✗'));
+  chequear(p5 === 's-supervisor', 'despues de la recarga automatica Pedro no puede entrar');
 
   await browser.close();
   if (fallos.length) {
