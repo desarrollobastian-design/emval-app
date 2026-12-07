@@ -1563,6 +1563,19 @@ if (location.hostname === 'desarrollobastian-design.github.io') {
         true // renovar el token solo
       );
       window._appCheckActivo = true;
+      // La recuperacion de la entrada (_recargarRecaptcha) necesita saber si el script de reCAPTCHA que
+      // App Check acaba de poner FALLO o SIGUE CARGANDO: pedir otro mientras el primero carga solo lo junta
+      // el navegador con el primero, y al llegar correria dos veces (revisor, 07-12, 3a vuelta, obs. 3).
+      try {
+        const rc = Array.prototype.slice.call(document.querySelectorAll('script')).filter(function(s) {
+          return (s.src || '').indexOf('recaptcha/enterprise.js') >= 0;
+        })[0];
+        if (rc) {
+          window._estadoRecaptcha = 'cargando';
+          rc.addEventListener('load', function(){ window._estadoRecaptcha = 'cargo'; });
+          rc.addEventListener('error', function(){ window._estadoRecaptcha = 'fallo'; });
+        }
+      } catch (e) {}
     } else {
       console.warn('App Check no cargó: Firestore sigue sin token en esta sesión');
     }
@@ -2354,7 +2367,7 @@ const _FALLO_ENTRADA = {
   'sin-sdk': 'No cargó la entrada en este teléfono. Con señal, cierra la app por completo y ábrela de nuevo. (ref: sin-sdk)',
   'red-cortada': 'Se cortó la conexión con el servidor. Vuelve a intentar en unos segundos. (ref: red)',
   'sin-respuesta': 'El servidor no respondió a tiempo. Puede ser la señal: vuelve a intentar. (ref: timeout)',
-  'sin-internet': 'El teléfono no tiene internet aunque muestre señal. Prueba en otro lugar y vuelve a intentar. (ref: sin-internet)',
+  'sin-internet': 'Internet no respondió aunque el teléfono muestra señal. Busca mejor señal y vuelve a intentar. (ref: sin-internet)',
 };
 const _REF_FALLO = { 'recaptcha': 'recaptcha', 'app-check': 'app-check', 'sin-sdk': 'sin-sdk', 'red-cortada': 'red', 'sin-respuesta': 'timeout', 'sin-internet': 'sin-internet' };
 // `verif` ('vencido' | 'fallos'): el tecnico tampoco puede entrar con el verificador del telefono, y el
@@ -2369,7 +2382,8 @@ function _textoFalloEntrada(d, verif) {
       (verif === 'vencido' ? 'pasaron más de 14 días sin entrar con señal aquí.' : 'hubo 5 PIN equivocados en este teléfono.');
     return txt + ' (ref: ' + ref.slice(0, Math.max(8, 122 - txt.length - 8)) + ')';
   }
-  if (d && d.yaRecargo) return 'La app ya se recargó y la verificación de seguridad sigue sin responder. Si sigue, avisa a CorexOn. (ref: ' + ref + ')';
+  // Recargar no la destrabo: queda el remedio manual, que es lo unico que sirve en esos 3 min (revisor, 3a vuelta, obs. 4).
+  if (d && d.yaRecargo) return 'Sigue sin responder la verificación de seguridad tras recargar. Cierra la app por completo y ábrela. (ref: ' + ref + ')';
   if (_FALLO_ENTRADA[causa]) return _FALLO_ENTRADA[causa];
   if (d && d.code) return 'El servidor respondió con un error. Vuelve a intentar; si sigue, avisa a CorexOn. (ref: ' + ref + ')';
   return 'Error inesperado al entrar. Vuelve a intentar; si sigue, avisa a CorexOn. (ref: ' + ref + ')';
@@ -2390,9 +2404,9 @@ function _sondaAppCheck() {
 /* LA ENTRADA SE RECUPERA SOLA (07-12-2026, Bastián: «construye la recuperación automática»; audio de
    Pedro: «no me deja»). Cuando lo que se colgó es App Check, antes de rendirse la app:
    1. Mira si hay internet de verdad (HEAD a gstatic, 5 s). Si no hay, lo dice: no es App Check.
-   2. Si el script de reCAPTCHA nunca cargó, lo vuelve a pedir y le pasa a App Check el aviso de
-      «cargó» que se perdió. Medido con el SDK real 9.23.0: así App Check se destraba en la misma página
-      y hasta el inicio de sesión que seguía colgado llega al servidor. Se reintenta con la misma clave.
+   2. Si el script de reCAPTCHA falló, lo vuelve a pedir y le pasa a App Check el aviso de «cargó» que
+      se perdió (si sigue cargando, lo espera). Medido con el SDK real 9.23.0: así App Check se destraba en
+      la misma página y hasta el inicio de sesión que seguía colgado llega al servidor. Se retoma ese intento.
    3. Si no se destraba (o lo colgado es el canje), recarga la página UNA vez cada 3 min y vuelve sola a
       la pantalla de quien estaba entrando. Lo hace la pantalla de entrada, no esta función. */
 const AUTH_MS_SONDA_RED = 5000;
@@ -2412,9 +2426,11 @@ function _hayInternet(ms) {
     }).then(function(){ clearTimeout(to); resolve(true); }, function(){ clearTimeout(to); resolve(false); });
   });
 }
-// 'ok' si reCAPTCHA cargó al segundo intento y App Check recibió su aviso. El aviso es el `onload` que
-// App Check le puso a SU script; se le quita antes de llamarlo, para que si ese script llega tarde no
-// inicialice dos veces. Si algo no calza con lo esperado, no toca nada.
+// 'ok' si reCAPTCHA cargó y App Check recibió su aviso. El aviso es el `onload` que App Check le puso a SU
+// script, y se da UNA sola vez aunque ese script llegue tarde (revisor, 3a vuelta, obs. 3: llegaban dos).
+// Si ese script SIGUE CARGANDO (lo anota la activacion en _estadoRecaptcha) no se pide otro: el navegador
+// lo juntaria con el primero y al llegar correria dos veces; se espera al primero, que avisa solo. Si
+// FALLO (o no se sabe), se pide de nuevo. Si algo no calza con lo esperado, no toca nada.
 function _recargarRecaptcha(ms) {
   return new Promise(function(resolve) {
     if (window.grecaptcha && window.grecaptcha.enterprise) return resolve('ya-estaba');
@@ -2423,19 +2439,30 @@ function _recargarRecaptcha(ms) {
       return (s.src || '').indexOf('recaptcha/enterprise.js') >= 0 && typeof s.onload === 'function';
     })[0];
     if (!viejo) return resolve('sin-script');
-    const avisar = viejo.onload;
-    viejo.onload = null;
-    const s = document.createElement('script');
-    s.src = viejo.src;
+    const original = viejo.onload;
+    let avisado = false;
+    const avisar = function() { if (avisado) return; avisado = true; return original.apply(viejo, arguments); };
+    viejo.onload = avisar;
     let listo = false;
-    const fin = function(x){ if (!listo) { listo = true; if (x !== 'ok' && !viejo.onload) viejo.onload = avisar; resolve(x); } };
-    s.onload = function() {
-      if (!(window.grecaptcha && window.grecaptcha.enterprise)) return fin('cargo-sin-grecaptcha');
-      try { avisar.call(viejo); fin('ok'); } catch (e) { fin('error'); }
-    };
-    s.onerror = function(){ fin('no-cargo'); };
+    const fin = function(x){ if (!listo) { listo = true; resolve(x); } };
     setTimeout(function(){ fin('plazo'); }, ms);
-    document.head.appendChild(s);
+    const pedirOtro = function() {
+      const s = document.createElement('script');
+      s.src = viejo.src;
+      s.onload = function() {
+        if (!(window.grecaptcha && window.grecaptcha.enterprise)) return fin('cargo-sin-grecaptcha');
+        try { avisar(); fin('ok'); } catch (e) { fin('error'); }
+      };
+      s.onerror = function(){ fin('no-cargo'); };
+      document.head.appendChild(s);
+    };
+    if (window._estadoRecaptcha === 'cargando' && typeof viejo.addEventListener === 'function') {
+      // Su `onload` (el aviso) corre antes que esto: se registro primero.
+      viejo.addEventListener('load', function(){ fin(window.grecaptcha && window.grecaptcha.enterprise ? 'ok' : 'cargo-sin-grecaptcha'); });
+      viejo.addEventListener('error', pedirOtro);
+      return;
+    }
+    pedirOtro();
   });
 }
 // Con la entrada colgada por App Check: devuelve el resultado del reintento si lo hubo y no fue 'sin-red'
@@ -2446,11 +2473,24 @@ async function _recuperarEntrada(det, reintentar, puedeRecargar) {
   // tardia cerraria la sesion antes de que el reintento la recoja. Si no se retoma, se le devuelve.
   const pend = det.pendiente;
   if (pend) det.retomado = true;
-  const soltar = function(){ if (pend && det.retomado) { det.retomado = false; pend.then(det.tardia, function(){}); } };
-  toast('La verificación de seguridad no respondió. Intentando destrabarla…');
+  // Si respondio mientras estaba reservado, su respuesta quedo en `respuestaReservada` y se revisa aca,
+  // una sola vez (revisor, 3a vuelta, obs. 6: antes se revisaba dos veces).
+  const soltar = function(){
+    if (!pend || !det.retomado) return;
+    det.retomado = false;
+    if (det.respuestaReservada) { const r = det.respuestaReservada; det.respuestaReservada = null; det.tardia(r); }
+  };
+  // Un aviso por etapa: la recuperacion puede durar ~20 s mas y la pantalla no puede quedar muda (obs. 2).
+  toast(det.causa === 'recaptcha' ? 'No cargó la verificación de seguridad. Revisando la conexión para cargarla otra vez…' :
+    'La verificación de seguridad no respondió. Revisando la conexión…');
   if (!(await _hayInternet(AUTH_MS_SONDA_RED))) { soltar(); det.causa = 'sin-internet'; return null; }
-  const rc = det.causa === 'recaptcha' ? await _recargarRecaptcha(AUTH_MS_RECAPTCHA) : '';
+  let rc = '';
+  if (det.causa === 'recaptcha') {
+    toast('Hay internet. Cargando otra vez la verificación de seguridad…');
+    rc = await _recargarRecaptcha(AUTH_MS_RECAPTCHA);
+  }
   if (rc === 'ok' || rc === 'ya-estaba') {
+    toast('Verificación de seguridad lista. Entrando…');
     const d2 = { reusar: pend, plazoMs: AUTH_MS_RETOMAR };
     const r2 = await reintentar(d2);
     if (r2 !== 'sin-red') return r2;
@@ -2463,6 +2503,25 @@ async function _recuperarEntrada(det, reintentar, puedeRecargar) {
   if (previa && previa.en && Date.now() - previa.en < RECARGA_ENTRADA_MS) det.yaRecargo = true;
   else det.recargar = true;
   return null;
+}
+// Al destrabarse App Check salen al servidor TODOS los intentos colgados de esta carga de la pagina, no
+// solo el que se retoma (revisor, 3a vuelta, obs. 1). Firebase tiene UNA sesion: el de otra persona que
+// responde despues reemplaza la de quien entro. Por eso, entrando con intentos colgados, se esperan
+// (hasta AUTH_MS_COLGADOS) y si la sesion ya no es de quien entra se abre otra vez con su clave.
+const AUTH_MS_COLGADOS = 3000;
+const _intentosColgados = new Set();
+async function _asegurarSesionPropia(correo, clave, uid, d) {
+  const pend = Array.from(_intentosColgados);
+  if (pend.length) {
+    await new Promise(function(res) {
+      let n = pend.length;
+      const uno = function(){ if (--n === 0) res(); };
+      pend.forEach(function(p){ p.then(uno, uno); });
+      setTimeout(res, AUTH_MS_COLGADOS);
+    });
+  }
+  if (_uidSesionFirebase() === uid) return 'ok';
+  return _iniciarSesionFirebase(correo, clave, uid, d);
 }
 // La pantalla de entrada recarga la página. Sin sessionStorage no hay freno de bucles: no se recarga.
 function _recargarParaEntrar(nombre) {
@@ -2481,7 +2540,7 @@ function _volverTrasRecarga(intento) {
   m.vuelto = true;
   try { sessionStorage.setItem(RECARGA_ENTRADA_KEY, JSON.stringify(m)); } catch (e) {}
   if (estado.usuario && estado.usuario !== m.nombre) return;   // ya eligieron a otra persona
-  seleccionarUsuario(m.nombre, f.cargo, String(m.nombre).charAt(0).toUpperCase());
+  seleccionarUsuario(m.nombre, f.cargo, f.letra || String(m.nombre).charAt(0).toUpperCase());
   const txt = 'Se recargó la app para destrabar la verificación de seguridad. Escribe tu ' +
     (f.cargo === 'Administrador' ? 'contraseña' : 'PIN') + ' otra vez.';
   const err = document.getElementById('admin-pass-error');
@@ -2493,7 +2552,7 @@ function _verificadorVigente(uid) {
   const v = _leerVerificador(uid);
   return !!(v && v.sal && v.h && v.en && Date.now() - v.en <= VERIF_MAX_DIAS * 86400000);
 }
-const _FICHAS = {};          // nombre -> { uid, correo, cargo } (del directorio)
+const _FICHAS = {};          // nombre -> { uid, correo, cargo, letra } (del directorio)
 let pinActual = '';
 let _pinTimer = null;   // la validacion del PIN agendada al cuarto digito (ver validarPin)
 let _credPendiente = null;   // entro SIN señal: { uid, correo, clave } solo en memoria, para Firebase
@@ -2666,9 +2725,13 @@ async function _iniciarSesionFirebase(correo, clave, uidEsperado, detalle) {
       }
       // Revision final de Codex (P1-2): tras un timeout, la respuesta de Firebase puede llegar DESPUES
       // y dejar abierta una sesion que nadie reviso. Si llega, se revisa ahi (_sesionTardia).
-      // Si la recuperacion retoma este intento (d.retomado), la respuesta la revisa ella, no _sesionTardia.
+      // Si la recuperacion retoma este intento (d.retomado), la respuesta la revisa ella, no _sesionTardia;
+      // si lo suelta despues de que respondio, la revisa con la respuesta guardada (respuestaReservada).
       d.tardia = function(r){ _sesionTardia(r, uidEsperado); };
-      intento.then(function(r){ if (!d.retomado) d.tardia(r); }, function(){});
+      intento.then(function(r){ if (d.retomado) d.respuestaReservada = r; else d.tardia(r); }, function(){});
+      _intentosColgados.add(intento);
+      const quitar = function(){ _intentosColgados.delete(intento); };
+      intento.then(quitar, quitar);
       d.pendiente = intento;
       d.code = c;
       if (navigator.onLine === false) d.causa = 'sin-senal';
@@ -2684,7 +2747,13 @@ async function _iniciarSesionFirebase(correo, clave, uidEsperado, detalle) {
 // Una respuesta de inicio de sesion que llego despues de darla por perdida. Se queda solo si es de
 // quien esta en la app (o de la salida diferida, que la necesita para subir su cola). Si no, se cierra:
 // ningun permiso queda abierto por una respuesta que llego tarde.
+// Mientras alguien esta entrando no se decide: quien entra todavia no figura en _uidEnLaApp, y cerrar ahora
+// le cerraria la sesion que su intento retomado acaba de abrir (revisor, 3a vuelta, obs. 1: con dos toques,
+// 9 de 25 corridas con el SDK real). Se decide cuando esa entrada termina (_entrarConCuenta).
+let _entradasEnCurso = 0;
+const _tardiasEnEspera = [];
 function _sesionTardia(r, uidEsperado) {
+  if (_entradasEnCurso > 0) { _tardiasEnEspera.push([r, uidEsperado]); return; }
   const a = _authFirebase();
   const uid = (r && r.user && r.user.uid) || '';
   if (!a || !uid) return;
@@ -2701,8 +2770,16 @@ function _textoEspera(ms) {
   return 'Demasiados intentos. Espera ' + min + (min === 1 ? ' minuto' : ' minutos') + ' y vuelve a intentar.';
 }
 
-// Decide si `nombre` entra con `secreto` (PIN o clave). Devuelve { ok, sinSenal, msg }.
+// Decide si `nombre` entra con `secreto` (PIN o clave). Devuelve { ok, sinSenal, msg }. Mientras corre,
+// las respuestas tardias esperan (_sesionTardia) y se revisan al terminar, ya con _uidEnLaApp al dia.
 async function _entrarConCuenta(nombre, secreto, esClave) {
+  _entradasEnCurso++;
+  try { return await _entrarConCuentaVigilada(nombre, secreto, esClave); }
+  finally {
+    if (--_entradasEnCurso === 0) _tardiasEnEspera.splice(0).forEach(function(x){ _sesionTardia(x[0], x[1]); });
+  }
+}
+async function _entrarConCuentaVigilada(nombre, secreto, esClave) {
   const f = _FICHAS[nombre];
   if (!f || !f.uid) return { ok: false, msg: ACCESO_DESACTIVADO };
   const espera = _esperaIntentos(f.uid);
@@ -2717,6 +2794,12 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
   if (r === 'sin-red' && (privilegiado || !_verificadorVigente(f.uid))) {
     const r2 = await _recuperarEntrada(det, function(d2){ return _iniciarSesionFirebase(correo, claveFb, f.uid, d2); }, true);
     if (r2) r = r2;
+  }
+  // Otros intentos colgados de esta carga pueden responder despues y reemplazar la sesion (obs. 1).
+  if (r === 'ok' && _intentosColgados.size) {
+    const d3 = { plazoMs: AUTH_MS_RETOMAR };
+    r = await _asegurarSesionPropia(correo, claveFb, f.uid, d3);
+    if (r !== 'ok') ['causa', 'code', 'msg'].forEach(function(k){ det[k] = d3[k]; });
   }
   if (r === 'ok') {
     _limpiarFallos(f.uid);
@@ -2867,6 +2950,11 @@ async function verificarPasswordAdmin() {
   let r = await _iniciarSesionFirebase(correoF, pass, f.uid, det);
   // Se destraba en la pagina si se puede; no se recarga: Pedro esta a mitad de algo en el panel.
   if (r === 'sin-red') { const r2 = await _recuperarEntrada(det, function(d2){ return _iniciarSesionFirebase(correoF, pass, f.uid, d2); }, false); if (r2) r = r2; }
+  if (r === 'ok' && _intentosColgados.size) {
+    const d3 = { plazoMs: AUTH_MS_RETOMAR };
+    r = await _asegurarSesionPropia(correoF, pass, f.uid, d3);
+    if (r !== 'ok') ['causa', 'code', 'msg'].forEach(function(k){ det[k] = d3[k]; });
+  }
   if (r === 'ok') { _limpiarFallos(f.uid); return true; }
   if (r === 'sin-red') {
     toast(det.causa === 'sin-senal' ? 'Sin señal no se puede confirmar. Intenta con señal.' : _textoFalloEntrada(det));
@@ -3248,6 +3336,12 @@ function loginExitoso() {
    un Administrador no entra nunca por PIN, y la pantalla del PIN tiene que seguir abierta. Con Firebase
    Auth la cuenta del Administrador ademas no acepta una clave derivada de un PIN. */
 let _entrando = false;   // un toque de mas mientras Firebase responde no lanza un segundo intento
+// ¿Sigue abierta la pantalla de entrada de `nombre`? Si volvio a la lista con la flecha, no se recarga
+// (revisor, 3a vuelta, obs. 6: recargaba igual y lo devolvia solo a la pantalla de esa persona).
+function _enEntradaDe(nombre) {
+  const s = document.getElementById('s-pin');
+  return !!(s && s.classList.contains('active')) && estado.usuario === nombre;
+}
 
 async function validarPin(quien) {
   if (_entrando) return;
@@ -3269,7 +3363,7 @@ async function validarPin(quien) {
   if (r.ok) {
     loginExitoso();
     if (r.sinSenal) toast('Entraste sin señal. Tu trabajo sube solo cuando vuelva la señal.');
-  } else if (r.recargar && _recargarParaEntrar(nombre)) {
+  } else if (r.recargar && _enEntradaDe(nombre) && _recargarParaEntrar(nombre)) {
     toast(RECARGANDO_ENTRADA);
   } else {
     toast(r.msg);
@@ -3293,7 +3387,7 @@ async function validarPassword() {
     errDiv.style.display = 'none';
     loginExitoso();
     if (r.sinSenal) toast('Entraste sin señal. Lo que hagas sube solo cuando vuelva la señal.');
-  } else if (r.recargar && _recargarParaEntrar(nombre)) {
+  } else if (r.recargar && _enEntradaDe(nombre) && _recargarParaEntrar(nombre)) {
     inp.value = '';
     errDiv.textContent = RECARGANDO_ENTRADA;
     errDiv.style.display = 'block';
@@ -8927,7 +9021,7 @@ function _renderListaUsuarios(docs) {
     // Solo lo que hace falta para iniciar sesion: el secreto lo verifica Firebase (ver
     // _entrarConCuenta). Sin clave por defecto en ningun caso (PR #63).
     const cargo = d.cargo || 'Tecnico en terreno';
-    _FICHAS[d.nombre] = { uid: d._id, correo: d.correo || (d._id ? _correoDeCuenta(d._id) : ''), cargo: cargo };
+    _FICHAS[d.nombre] = { uid: d._id, correo: d.correo || (d._id ? _correoDeCuenta(d._id) : ''), cargo: cargo, letra: d.letra || '' };
     const color = colorFijoPorCargo[cargo] || _colorPorNombre(d.nombre);
     lista.appendChild(_crearUsuarioItem(d.nombre, cargo, d.letra || d.nombre.charAt(0).toUpperCase(), color));
   });
