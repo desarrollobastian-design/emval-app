@@ -21,8 +21,13 @@
    9. Tecnico con verificador y el servidor colgado: entra con el verificador, como antes.
    10. Confirmar una accion como Administrador con App Check colgado: dice la causa, no «sin señal».
    11. Cada mensaje cabe en el toast de 9 s (15 caracteres por segundo, 0,8 s para notarlo).
+   12. (Revisor, obs. 2) App Check sin responder con reCAPTCHA YA cargado (puede ser la señal): la
+       referencia es otra y el texto no promete que cerrar la app lo arregle.
+   13. (Revisor, obs. 3) Tecnico en linea con el verificador vencido (14 dias) o borrado (5 PIN): el aviso
+       dice eso, ademas de que el servidor no respondio.
+   14. (Revisor, obs. 6) Un error sin codigo no se atribuye al servidor.
 
-   Contraprueba: contra el codigo anterior al arreglo (ce4c41e) los tramos 1-6, 8 y 10 fallan.
+   Contraprueba: contra el codigo anterior al arreglo (ce4c41e) fallan todos menos el 7 y el 9.
 
    Uso:  node tests/con-senal-no-dice-sin-senal.js index.html
    Sale 0 si todo se cumple; 1 si no. */
@@ -70,6 +75,7 @@ function montar(op) {
       if (!modo.red) return Promise.reject(Object.assign(new Error('red'), { code: 'auth/network-request-failed' }));
       if (f === 'cuelga') return new Promise(() => {});
       if (f && f.indexOf('auth/') === 0) return Promise.reject(Object.assign(new Error('x'), { code: f }));
+      if (f === 'sin-codigo') return Promise.reject(new TypeError('algo raro'));
       if (cuentas[correo] !== undefined && cuentas[correo] === clave) {
         actual = { uid: correo.split('@')[0] };
         return Promise.resolve({ user: actual });
@@ -78,7 +84,7 @@ function montar(op) {
     }
   };
   const appCheck = { getToken() { return op.appCheckColgado ? new Promise(() => {}) : Promise.resolve({ token: 'tok' }); } };
-  const window = { _appCheckActivo: true, firebase: op.sinSdk ? { appCheck: () => appCheck } : { auth: () => auth, appCheck: () => appCheck } };
+  const window = { _appCheckActivo: true, grecaptcha: op.recaptchaCargado ? { enterprise: {} } : undefined, firebase: op.sinSdk ? { appCheck: () => appCheck } : { auth: () => auth, appCheck: () => appCheck } };
   const document = { head: { appendChild(s) { if (op.alCargarScript) op.alCargarScript(s); } }, createElement: () => ({}) };
   const navigator = { get onLine() { return modo.red; } };
   const toasts = [];
@@ -104,6 +110,16 @@ function montar(op) {
   cuentas[api._correoDeCuenta('u_beto')] = api._claveFirebaseDePin('7305');
   cuentas[api._correoDeCuenta('u_pedro')] = CLAVE_PEDRO;
   return { api, mem, modo, toasts, estado, setPedir: v => { respuestaPedir = v; } };
+}
+const DIA = 86400000;
+async function tecnicoConLapida(lapida) {
+  const t = montar();
+  await t.api._entrarConCuenta('Ana Prueba', PIN_ANA, false);              // con señal: deja su verificador
+  const k = Object.keys(t.mem).find(x => x.indexOf('emval_verif_') === 0);
+  if (lapida === 'vencido' && k) { const v = JSON.parse(t.mem[k]); v.en = Date.now() - 15 * DIA; t.mem[k] = JSON.stringify(v); }
+  if (lapida === 'fallos' && k) t.mem[k] = JSON.stringify({ fin: 'fallos', en: Date.now() });
+  const t2 = montar({ mem: t.mem }); t2.modo.cuelgaSiempre = true;
+  return { k, r: await t2.api._entrarConCuenta('Ana Prueba', PIN_ANA, false) };
 }
 const cronometro = async fn => { const t0 = Date.now(); const r = await fn(); return { r, ms: Date.now() - t0 }; };
 const linea = (n, txt, ok) => console.log((n + ')').padEnd(4) + txt + ' ' + (ok ? '✓' : '✗'));
@@ -188,11 +204,36 @@ const linea = (n, txt, ok) => console.log((n + ')').padEnd(4) + txt + ' ' + (ok 
   chequear(ok10, 'confirmar como Administrador con App Check colgado dice «' + m10 + '»');
 
   // 11. Caben en el toast
-  const textos = Object.values(t1.api.textos).concat([t1.api.textoDe({ causa: 'error', code: 'auth/un-codigo-de-firebase-muy-largo-de-verdad' })]);
+  const largo = 'auth/un-codigo-de-firebase-muy-largo-de-verdad';
+  const textos = Object.values(t1.api.textos).concat([t1.api.textoDe({ causa: 'error', code: largo }),
+    t1.api.textoDe({ causa: 'error', msg: 'un mensaje de error muy largo de algo que no es firebase' }),
+    t1.api.textoDe({ causa: 'error', code: largo }, 'vencido'), t1.api.textoDe({ causa: 'app-check' }, 'vencido'),
+    t1.api.textoDe({ causa: 'error', code: largo }, 'fallos'), t1.api.textoDe({ causa: 'recaptcha' }, 'fallos')]);
   const largos = textos.filter(x => x.length > TOAST_CABE);
   const ok11 = textos.length >= 5 && !largos.length;
   linea(11, textos.length + ' mensajes, el más largo de ' + Math.max(0, ...textos.map(x => x.length)) + ' caracteres (caben ' + TOAST_CABE + ')', ok11);
   chequear(ok11, 'faltan mensajes o alguno no cabe en el toast de 9 s: ' + largos.join(' | '));
+
+  // 12. App Check sin responder con reCAPTCHA ya cargado
+  const t12 = montar({ appCheckColgado: true, recaptchaCargado: true }); t12.modo.cuelgaSiempre = true;
+  const r12 = await t12.api._entrarConCuenta('Pedro Prueba', CLAVE_PEDRO, true);
+  const ok12 = !r12.ok && /ref: app-check/.test(r12.msg || '') && /señal/.test(r12.msg) && !/ref: app-check/.test(e1.r.msg) && !SIN_SENAL.test(r12.msg);
+  linea(12, 'Canje sin respuesta (reCAPTCHA cargado) → «' + r12.msg + '»', ok12);
+  chequear(ok12, 'con reCAPTCHA cargado y App Check sin responder no se distingue del script que no cargo, o no se menciona la señal («' + r12.msg + '»)');
+
+  // 13. Tecnico en linea con el verificador vencido o borrado
+  const v13 = await tecnicoConLapida('vencido'), f13 = await tecnicoConLapida('fallos');
+  const ok13 = !!v13.k && !v13.r.ok && /14 días/.test(v13.r.msg || '') && /servidor/.test(v13.r.msg) && !SIN_SENAL.test(v13.r.msg) &&
+    !f13.r.ok && /5 PIN/.test(f13.r.msg || '') && /servidor/.test(f13.r.msg) && !SIN_SENAL.test(f13.r.msg);
+  linea(13, 'Técnico en línea, verificador vencido → «' + v13.r.msg + '»; borrado → «' + f13.r.msg + '»', ok13);
+  chequear(ok13, 'un tecnico en linea con el verificador vencido o borrado no sabe por que no entra');
+
+  // 14. Error sin codigo
+  const t14 = montar(); t14.modo.fallas = ['sin-codigo'];
+  const r14 = await t14.api._entrarConCuenta('Pedro Prueba', CLAVE_PEDRO, true);
+  const ok14 = !r14.ok && /inesperado/.test(r14.msg || '') && !/servidor respondió/.test(r14.msg) && /algo raro/.test(r14.msg);
+  linea(14, 'Error sin código → «' + r14.msg + '»', ok14);
+  chequear(ok14, 'un error sin codigo se atribuye al servidor o no lleva referencia («' + r14.msg + '»)');
 
   terminar();
 })().catch(e => { console.error('FALLA — la prueba se cayo:', e && e.message); process.exit(1); });

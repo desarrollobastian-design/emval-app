@@ -2345,17 +2345,29 @@ const AUTH_MS_INICIO = 15000;
    da auth/network-request-failed al instante. Cada causa tiene su texto (regla 11; cabe en el toast de
    9 s) y una referencia corta para CorexOn: con la captura se sabe cual fue. */
 const AUTH_REINTENTO_RED_MS = 1500;   // un corte al instante (cambio de antena 4G/5G) se reintenta una vez
+// Revisor (07-12, obs. 2): con barras y sin datos App Check tambien se queda sin responder, y cerrar la
+// app no arregla la señal. Por eso se separa el script de reCAPTCHA que nunca cargo (al reabrir se vuelve
+// a pedir) del canje que no responde (puede ser la señal), y ningun texto promete un solo remedio.
 const _FALLO_ENTRADA = {
-  'app-check': 'La verificación de seguridad no respondió. Cierra la app por completo y ábrela de nuevo. (ref: app-check)',
-  'sin-sdk': 'No cargó la entrada en este teléfono. Cierra la app por completo y ábrela de nuevo. (ref: sin-sdk)',
+  'recaptcha': 'No cargó la verificación de seguridad. Con señal, cierra la app por completo y ábrela de nuevo. (ref: recaptcha)',
+  'app-check': 'La verificación de seguridad no respondió. Revisa la señal; si la tienes, cierra y abre la app. (ref: app-check)',
+  'sin-sdk': 'No cargó la entrada en este teléfono. Con señal, cierra la app por completo y ábrela de nuevo. (ref: sin-sdk)',
   'red-cortada': 'Se cortó la conexión con el servidor. Vuelve a intentar en unos segundos. (ref: red)',
   'sin-respuesta': 'El servidor no respondió a tiempo. Puede ser la señal: vuelve a intentar. (ref: timeout)',
 };
-function _textoFalloEntrada(d) {
-  const t = _FALLO_ENTRADA[d && d.causa];
-  if (t) return t;
-  return 'El servidor respondió con un error. Vuelve a intentar; si sigue, avisa a CorexOn. (ref: ' +
-    String((d && d.code) || 'sin código').slice(0, 30) + ')';
+const _REF_FALLO = { 'recaptcha': 'recaptcha', 'app-check': 'app-check', 'sin-sdk': 'sin-sdk', 'red-cortada': 'red', 'sin-respuesta': 'timeout' };
+// `verif` ('vencido' | 'fallos'): el tecnico tampoco puede entrar con el verificador del telefono, y el
+// aviso dice por que (revisor, obs. 3: antes se perdia y «vuelve a intentar» no servia nunca).
+function _textoFalloEntrada(d, verif) {
+  const causa = d && d.causa;
+  const ref = _REF_FALLO[causa] || String((d && d.code) || (d && d.msg) || 'sin código').slice(0, verif ? 14 : 30);
+  if (verif === 'vencido' || verif === 'fallos') {
+    return 'No hubo respuesta del servidor y sin él no entras: ' + (verif === 'vencido'
+      ? 'pasaron más de 14 días sin entrar con señal aquí.' : 'hubo 5 PIN equivocados en este teléfono.') + ' (ref: ' + ref + ')';
+  }
+  if (_FALLO_ENTRADA[causa]) return _FALLO_ENTRADA[causa];
+  if (d && d.code) return 'El servidor respondió con un error. Vuelve a intentar; si sigue, avisa a CorexOn. (ref: ' + ref + ')';
+  return 'Error inesperado al entrar. Vuelve a intentar; si sigue, avisa a CorexOn. (ref: ' + ref + ')';
 }
 // ¿App Check alcanza a entregar su token? Se pregunta junto con el inicio de sesion (no suma espera):
 // si al vencer el plazo sigue sin respuesta, lo que se colgo fue App Check, no la red de Auth.
@@ -2512,8 +2524,9 @@ async function _iniciarSesionFirebase(correo, clave, uidEsperado, detalle) {
   for (let vuelta = 0; ; vuelta++) {
     const intento = a.signInWithEmailAndPassword(correo, clave);
     try {
-      // El plazo es uno solo para los dos intentos: el reintento no estira la espera de quien entra.
-      const r = await _conTimeout(intento, Math.max(0, AUTH_MS_INICIO - (Date.now() - t0)), 'iniciar sesión');
+      // El plazo es uno solo para los dos intentos: el reintento no estira la espera de quien entra. Si la
+      // pausa se atraso (app en segundo plano), el segundo intento igual tiene 3 s (revisor, obs. 6).
+      const r = await _conTimeout(intento, Math.max(vuelta ? 3000 : 0, AUTH_MS_INICIO - (Date.now() - t0)), 'iniciar sesión');
       const uid = (r && r.user && r.user.uid) || (a.currentUser && a.currentUser.uid) || '';
       if (uidEsperado && uid !== uidEsperado) {
         try { await a.signOut(); } catch (e) {}
@@ -2538,10 +2551,11 @@ async function _iniciarSesionFirebase(correo, clave, uidEsperado, detalle) {
       intento.then(function(r){ _sesionTardia(r, uidEsperado); }, function(){});
       d.code = c;
       if (navigator.onLine === false) d.causa = 'sin-senal';
-      else if (!sonda.listo) d.causa = 'app-check';
+      // App Check sin responder: ¿el script de reCAPTCHA nunca cargo, o lo que no responde es el canje?
+      else if (!sonda.listo) d.causa = (window.grecaptcha && window.grecaptcha.enterprise) ? 'app-check' : 'recaptcha';
       else if (c === 'auth/network-request-failed') d.causa = 'red-cortada';
       else if (!c && e && typeof e.message === 'string' && e.message.indexOf('timeout') === 0) d.causa = 'sin-respuesta';
-      else { d.causa = 'error'; if (!c) d.code = String((e && e.message) || ''); }
+      else { d.causa = 'error'; if (!c) d.msg = String((e && e.message) || ''); }
       return 'sin-red';
     }
   }
@@ -2593,7 +2607,8 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
   if (r === 'no-activada') return { ok: false, msg: ENTRADA_NO_ACTIVADA };
   // Sin señal, o sin respuesta. Administrador y Supervisor no entran sin Firebase: no hay verificador
   // suyo en el telefono. «Sin señal» se dice solo si el telefono dice que no tiene red (07-12-2026).
-  if (privilegiado) return { ok: false, msg: det.causa === 'sin-senal' ? SIN_SENAL_PRIVILEGIADO : _textoFalloEntrada(det) };
+  // `reintentable`: no fue la clave; la pantalla de contraseña no la borra (revisor, obs. 6).
+  if (privilegiado) return { ok: false, reintentable: true, msg: det.causa === 'sin-senal' ? SIN_SENAL_PRIVILEGIADO : _textoFalloEntrada(det) };
   const v = await _verificarLocal(f.uid, claveFb);
   if (v === true) {
     _limpiarFallos(f.uid);
@@ -2609,8 +2624,11 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
     return { ok: true, sinSenal: true };
   }
   if (v === false) { _registrarFallo(f.uid); return { ok: false, msg: incorrecto }; }
-  // Con el telefono en linea el problema no es la señal: se dice lo que paso (07-12-2026).
-  if (det.causa !== 'sin-senal') return { ok: false, msg: _textoFalloEntrada(det) };
+  // Con el telefono en linea el problema no es la señal: se dice lo que paso (07-12-2026), y si el
+  // verificador vencio o se borro, tambien eso (revisor, obs. 3).
+  if (det.causa !== 'sin-senal') {
+    return { ok: false, reintentable: true, msg: _textoFalloEntrada(det, (v === 'vencido' || v === 'fallos') ? v : null) };
+  }
   if (v === 'vencido') return { ok: false, msg: SIN_SENAL_VENCIDO };
   if (v === 'fallos') return { ok: false, msg: SIN_SENAL_TRAS_FALLOS };
   return { ok: false, msg: PRIMERA_VEZ_CON_SENAL };
@@ -3146,7 +3164,7 @@ async function validarPassword() {
     loginExitoso();
     if (r.sinSenal) toast('Entraste sin señal. Lo que hagas sube solo cuando vuelva la señal.');
   } else {
-    inp.value = '';
+    if (!r.reintentable) inp.value = '';   // si no fue la clave, Pedro no la vuelve a escribir para reintentar
     errDiv.textContent = r.msg;
     errDiv.style.display = 'block';
     inp.focus();

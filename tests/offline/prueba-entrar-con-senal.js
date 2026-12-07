@@ -71,6 +71,7 @@ async function entrarPedro(page, esperaMs) {
     return pant === 's-supervisor' || (e && e.style.display !== 'none' && e.textContent.trim());
   }, null, { timeout: esperaMs }).catch(() => {});
   const r = await page.evaluate(() => ({ pantalla: (document.querySelector('.screen.active') || {}).id,
+    clave: ((document.getElementById('admin-pass-input') || {}).value || ''),
     aviso: (function(){ const e = document.getElementById('admin-pass-error'); return e && e.style.display !== 'none' ? e.textContent.trim() : ''; })(),
     intentos: (window.__AUTH_INTENTOS || []).length }));
   r.ms = Date.now() - t0; r.intentos -= intentos0;
@@ -112,6 +113,9 @@ async function entrarPedro(page, esperaMs) {
   P('3) App Check      → a los ' + Math.round(r3.ms / 1000) + ' s: «' + r3.aviso + '» ' + (ok3 ? '✓' : '✗'));
   chequear(ok3, 'con el telefono en linea y App Check colgado, el aviso no dice la causa: «' + r3.aviso + '»');
   chequear(r3.ms < 20000, 'el aviso tarda mas que el plazo de 15 s (' + r3.ms + ' ms)');
+  // Revisor (obs. 6): no fue la clave, asi que el campo la conserva para reintentar sin reescribirla.
+  P('   y la contraseña ' + (r3.clave === CLAVE_PRUEBA ? 'sigue escrita para reintentar ✓' : 'SE BORRÓ ✗'));
+  chequear(r3.clave === CLAVE_PRUEBA, 'tras un fallo que no es de la clave, el campo de la contraseña se borra');
   await page.evaluate(() => { window.__AUTH_CUELGA = false; window._appCheckActivo = false; });
 
   // 4. Sin señal de verdad
