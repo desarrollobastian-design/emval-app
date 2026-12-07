@@ -2607,8 +2607,7 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
   if (r === 'no-activada') return { ok: false, msg: ENTRADA_NO_ACTIVADA };
   // Sin señal, o sin respuesta. Administrador y Supervisor no entran sin Firebase: no hay verificador
   // suyo en el telefono. «Sin señal» se dice solo si el telefono dice que no tiene red (07-12-2026).
-  // `reintentable`: no fue la clave; la pantalla de contraseña no la borra (revisor, obs. 6).
-  if (privilegiado) return { ok: false, reintentable: true, msg: det.causa === 'sin-senal' ? SIN_SENAL_PRIVILEGIADO : _textoFalloEntrada(det) };
+  if (privilegiado) return { ok: false, msg: det.causa === 'sin-senal' ? SIN_SENAL_PRIVILEGIADO : _textoFalloEntrada(det) };
   const v = await _verificarLocal(f.uid, claveFb);
   if (v === true) {
     _limpiarFallos(f.uid);
@@ -2627,7 +2626,7 @@ async function _entrarConCuenta(nombre, secreto, esClave) {
   // Con el telefono en linea el problema no es la señal: se dice lo que paso (07-12-2026), y si el
   // verificador vencio o se borro, tambien eso (revisor, obs. 3).
   if (det.causa !== 'sin-senal') {
-    return { ok: false, reintentable: true, msg: _textoFalloEntrada(det, (v === 'vencido' || v === 'fallos') ? v : null) };
+    return { ok: false, msg: _textoFalloEntrada(det, (v === 'vencido' || v === 'fallos') ? v : null) };
   }
   if (v === 'vencido') return { ok: false, msg: SIN_SENAL_VENCIDO };
   if (v === 'fallos') return { ok: false, msg: SIN_SENAL_TRAS_FALLOS };
@@ -3164,7 +3163,9 @@ async function validarPassword() {
     loginExitoso();
     if (r.sinSenal) toast('Entraste sin señal. Lo que hagas sube solo cuando vuelva la señal.');
   } else {
-    if (!r.reintentable) inp.value = '';   // si no fue la clave, Pedro no la vuelve a escribir para reintentar
+    // Se vacia en todo fallo, tambien si no fue la clave: con el ojo cualquiera que tome el telefono la
+    // leeria (revisor, 2a vuelta, problema 2). Lo decidio Bastian el 07-12-2026: vaciar siempre.
+    inp.value = '';
     errDiv.textContent = r.msg;
     errDiv.style.display = 'block';
     inp.focus();

@@ -113,9 +113,10 @@ async function entrarPedro(page, esperaMs) {
   P('3) App Check      → a los ' + Math.round(r3.ms / 1000) + ' s: «' + r3.aviso + '» ' + (ok3 ? '✓' : '✗'));
   chequear(ok3, 'con el telefono en linea y App Check colgado, el aviso no dice la causa: «' + r3.aviso + '»');
   chequear(r3.ms < 20000, 'el aviso tarda mas que el plazo de 15 s (' + r3.ms + ' ms)');
-  // Revisor (obs. 6): no fue la clave, asi que el campo la conserva para reintentar sin reescribirla.
-  P('   y la contraseña ' + (r3.clave === CLAVE_PRUEBA ? 'sigue escrita para reintentar ✓' : 'SE BORRÓ ✗'));
-  chequear(r3.clave === CLAVE_PRUEBA, 'tras un fallo que no es de la clave, el campo de la contraseña se borra');
+  // Tras cualquier fallo el campo se vacia: con el ojo, quien tome el telefono leeria la clave
+  // (revisor, 2a vuelta, problema 2; Bastián, 07-12-2026: vaciar siempre).
+  P('   y la contraseña ' + (r3.clave === '' ? 'no queda escrita ✓' : 'QUEDÓ ESCRITA en el campo ✗'));
+  chequear(r3.clave === '', 'tras un fallo, la contraseña queda escrita en el campo y se puede leer con el ojo');
   await page.evaluate(() => { window.__AUTH_CUELGA = false; window._appCheckActivo = false; });
 
   // 4. Sin señal de verdad
