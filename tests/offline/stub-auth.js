@@ -74,6 +74,11 @@ const STUB_AUTH = `(function(){
     onAuthStateChanged: function(cb) { oyentes.push(cb); setTimeout(function(){ try { cb(actual); } catch (e) {} }, 0); return function(){}; },
     signInWithEmailAndPassword: function(correo, clave) {
       window.__AUTH_INTENTOS.push({ correo: correo, en: Date.now(), sinRed: sinRed() });
+      // 07-12-2026: con App Check colgado (reCAPTCHA no cargo o el canje no responde) el SDK real 9.23.0
+      // NO rechaza: se queda esperando el token y nunca llega al servidor (medido). Asi se imita.
+      if (window.__AUTH_CUELGA === true) return new Promise(function(){});
+      // Cortes de la conexion con el telefono en linea (cambio de antena): rechaza al instante, N veces.
+      if (window.__AUTH_CORTES > 0) { window.__AUTH_CORTES--; return Promise.reject(error('auth/network-request-failed')); }
       if (sinRed()) return new Promise(function(_, rej){ setTimeout(function(){ rej(error('auth/network-request-failed')); }, 30); });
       return window.firebase.firestore().collection('tecnicos').get().then(async function(s) {
         var d = (s && s.docs || []).find(function(x){ return correoDe(x.id) === String(correo).toLowerCase(); });
