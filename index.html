@@ -5114,6 +5114,98 @@ async function _ejecutarPostCorreo(post) {
   } catch(e) { console.warn('No se pudo marcar la cotizacion como enviada:', e); }
 }
 
+/* ─── LA RESERVA: EL AVISO QUE NO EXISTIA EN NINGUNA PARTE — OT #411801, 30-12-2026 ────────────
+   En un iPhone. Medido en el panel de EmailJS: el correo al local salio OK a
+   las 18:33:39 y la copia a administracion nunca llego a EmailJS. Habia cuota (5/200) y el PDF
+   subio. HIPOTESIS, no confirmada: se cerro la app entre un envio y el otro.
+   El hueco si esta confirmado en el codigo: la cola solo guarda lo que FALLA. Si la app muere
+   antes de intentar un aviso, o a mitad de su POST, ese aviso no queda escrito en el telefono.
+
+   Por eso el cierre RESERVA sus dos avisos apenas sabe el enlace del PDF, y cada reserva se suelta
+   solo cuando el aviso quedo despachado o en la cola. Va en una clave APARTE de la cola a
+   proposito: el ciclo de 90 s, la barra, el modal y el reporte no deben ver un aviso que el
+   cierre esta mandando en ese momento. */
+const _CORREOS_RESERVAS_KEY = 'emval_correos_reservas';
+// Una reserva de OTRA carga de la pagina mas joven que esto puede ser de una pestaña viva que
+// todavia esta cerrando la OT (el cierre completo cabe en unos 90 s): se espera.
+const _CORREOS_RESERVA_JOVEN_MS = 2 * 60 * 1000;
+// Identidad de ESTA carga de la pagina. Vive solo en memoria: al reabrir la app es otra.
+const _CORREOS_PAGINA = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+
+function _cargarReservas() {
+  try {
+    const l = JSON.parse(localStorage.getItem(_CORREOS_RESERVAS_KEY) || '[]');
+    return Array.isArray(l) ? l : [];
+  } catch(e) { return []; }
+}
+function _guardarReservas(lista) {
+  try { localStorage.setItem(_CORREOS_RESERVAS_KEY, JSON.stringify(lista)); }
+  catch(e) { console.warn('No se pudieron guardar las reservas de correo:', e); }
+}
+
+// Nunca lanza: sin reserva el cierre sigue como antes.
+function _reservarCorreo(params, opts) {
+  try {
+    opts = opts || {};
+    const id = _idDespacho(params, opts);
+    if (!id || _yaDespachado(id)) return;
+    const lista = _cargarReservas().filter(function(r){ return r.id !== id; });
+    lista.push({
+      id: id, params: params,
+      opts: { service: opts.service || '', template: opts.template || '', sello: opts.sello || '', post: opts.post || null },
+      creadoEn: Date.now(), enVuelo: 0, pagina: _CORREOS_PAGINA
+    });
+    _guardarReservas(lista);
+  } catch(e) { console.warn('No se pudo reservar el aviso:', e); }
+}
+
+// Justo antes del POST: si la app muere desde aca, el correo PUDO haber salido.
+function _marcarReservaEnVuelo(id) {
+  if (!id) return;
+  const lista = _cargarReservas();
+  const r = lista.filter(function(x){ return x.id === id; })[0];
+  if (!r) return;
+  r.enVuelo = Date.now();
+  if (r.params && !r.params.msg_id) r.params.msg_id = id;
+  _guardarReservas(lista);
+}
+
+// Suelta la reserva SOLO si el aviso quedo escrito en otra parte: en el libro de despachos o en la
+// cola. `_encolarCorreo` puede no guardarlo (otro aviso con la misma clave, localStorage lleno) y
+// en ese caso la reserva es la unica copia. Ninguna reserva se borra por antigüedad.
+function _soltarReserva(id) {
+  if (!id) return;
+  const lista = _cargarReservas();
+  const quedan = lista.filter(function(r){ return r.id !== id; });
+  if (quedan.length === lista.length) return;
+  if (!_yaDespachado(id) && !_cargarCorreosPendientes().some(function(c){ return c.despacho === id; })) return;
+  _guardarReservas(quedan);
+}
+
+// Pasa a la cola lo que dejo reservado una carga anterior de la app. Lo de ESTA pagina no se toca
+// sin importar la edad: iOS congela la pagina y al volver el cierre sigue vivo.
+function _rescatarReservas() {
+  try {
+    const ahora = Date.now();
+    _cargarReservas().forEach(function(r) {
+      if (r.pagina === _CORREOS_PAGINA) return;
+      if (ahora - r.creadoEn < _CORREOS_RESERVA_JOVEN_MS) return;
+      const enCola = function(){ return _cargarCorreosPendientes().some(function(c){ return c.despacho === r.id; }); };
+      // Si ya esta en la cola, lo encolo el propio envio y su juicio sobre la duda es el que vale.
+      if (!_yaDespachado(r.id) && !enCola()) {
+        // Con `enVuelo` pudo haber salido: se reenvia MARCADO. Sin el, nunca se intento: limpio.
+        _encolarCorreo(r.params, 'la app se cerró antes de enviarlo', r.opts, r.enVuelo > 0);
+        if (r.enVuelo > 0) {
+          const lista = _cargarCorreosPendientes();
+          lista.forEach(function(c){ if (c.despacho === r.id) c.intentadoEn = r.enVuelo; });
+          _guardarCorreosPendientes(lista);
+        }
+      }
+      _soltarReserva(r.id);
+    });
+  } catch(e) { console.warn('No se pudieron rescatar las reservas de correo:', e); }
+}
+
 // Envia. Si falla o EmailJS no esta disponible, encola en vez de perderlo.
 // Con la cola detenida NI SIQUIERA lo intenta: gastar una request contra una cuota agotada solo
 // hunde mas la cuenta. El aviso se guarda igual — nunca se pierde.
@@ -5126,19 +5218,22 @@ async function _enviarCorreoConDetalle(params, opts) {
   // Este telefono ya despacho este mismo aviso: no se le pega al servidor de nuevo. Cubre el
   // caso de los DOS productores —el cierre de la OT y la cola offline mandan el mismo aviso— y
   // ademas devuelve gratis una request de las 200 del mes.
-  if (_yaDespachado(desp)) { console.warn('Aviso ya despachado, no se reenvia:', desp); return { ok: true, err: null, bloqueo: null }; }
+  if (_yaDespachado(desp)) { console.warn('Aviso ya despachado, no se reenvia:', desp); _soltarReserva(desp); return { ok: true, err: null, bloqueo: null }; }
+  // Todo final de esta funcion suelta la reserva, SIEMPRE despues de encolar o anotar el despacho.
   if (typeof emailjs === 'undefined') {
     _encolarCorreo(params, 'el servicio de correo no cargó', opts, false);
+    _soltarReserva(desp);
     return { ok: false, err: null, bloqueo: null };
   }
   const bloqueo = _bloqueoCorreosVigente();
-  if (bloqueo) { _encolarCorreo(params, _textoBloqueoCorreos(bloqueo), opts, false); return { ok: false, err: null, bloqueo: bloqueo }; }
+  if (bloqueo) { _encolarCorreo(params, _textoBloqueoCorreos(bloqueo), opts, false); _soltarReserva(desp); return { ok: false, err: null, bloqueo: bloqueo }; }
   // Sin señal DECLARADA el POST no sale: es el fracaso mas frecuente y el mas barato de
   // clasificar. Sacarlo del monton dudoso hace que la mayoria de los reenvios salgan limpios,
   // sin marca. (navigator.onLine miente al reves —dice true con la señal muerta— pero cuando
   // dice false no hay red, y eso si es de fiar.)
   if (navigator.onLine === false) {
     _encolarCorreo(params, 'sin conexión', opts, false);
+    _soltarReserva(desp);
     return { ok: false, err: null, bloqueo: null };
   }
   // Identificador del aviso, para que dos copias del mismo correo se puedan reconocer como una
@@ -5149,9 +5244,11 @@ async function _enviarCorreoConDetalle(params, opts) {
   try {
     // El tercer argumento resuelve la duda cuando el envio confirma DESPUES de la guardia de
     // tiempo: llega tarde, pero llega, y entonces no hay nada que reenviar.
-    await _emailjsSend(params, opts.service, opts.template, function() { _desencolarCorreo(clave, desp); });
+    _marcarReservaEnVuelo(desp);
+    await _emailjsSend(params, opts.service, opts.template, function() { _desencolarCorreo(clave, desp); _soltarReserva(desp); });
     // Salio: si una version anterior de este mismo aviso quedo encolada, ya no corresponde.
     _desencolarCorreo(clave, desp);
+    _soltarReserva(desp);
     await _ejecutarPostCorreo(opts.post);
     return { ok: true, err: null, bloqueo: null };
   } catch(e) {
@@ -5161,11 +5258,13 @@ async function _enviarCorreoConDetalle(params, opts) {
     // No cabe: se rinde ESTE correo y nada mas. La cola sigue viva para todos los demas.
     if (err.clase === 'tamano') {
       _encolarCorreo(params, ((err.status || '') + ' ' + err.texto).trim(), opts, false, 'tamano');
+      _soltarReserva(desp);
       return { ok: false, err: err, bloqueo: null };
     }
     let b = null;
     if (err.clase === 'cuota' || err.clase === 'cuenta') b = _bloquearColaCorreos(err);
     _encolarCorreo(params, ((err.status || '') + ' ' + err.texto).trim(), opts, err.ambiguo);
+    _soltarReserva(desp);
     return { ok: false, err: err, bloqueo: b };
   }
 }
@@ -5186,6 +5285,8 @@ let _sincronizandoCorreos = false;
 // Invariante 2 (nuevo, 16-08-2026): un aviso que PUDO haber salido no se reenvia mudo — sale
 // marcado como reenvio. Ver el bloque del caso 614727 arriba.
 async function sincronizarCorreosPendientes() {
+  // Antes de cualquier salida: sin señal el aviso rescatado igual tiene que verse en la barra.
+  _rescatarReservas();
   if (!navigator.onLine || typeof emailjs === 'undefined') return;
   if (_sincronizandoCorreos) return;
   const lista = _cargarCorreosPendientes();
@@ -5394,22 +5495,11 @@ async function _reportarEstadoCorreos() {
 // (guardarYEnviarPDF) y la cola offline (sincronizarOTsPendientes)— pasan el mismo, asi que el
 // libro de despachos reconoce que es el mismo aviso aunque salgan con horas de diferencia. Antes
 // la unica identidad era el numero de OT, que ademas puede venir vacio (CABRERO y LAJA, 24-07).
-async function _notificarOTCompletada(numero, local, tecnico, tipo, fecha, pdfUrl, nota, clientId) {
-  // Los DOS productores de este aviso —el cierre y la cola offline— pasan por aca, asi que el
-  // sufijo se aplica una sola vez y cubre a ambos. Ver _SELLO_SIN_PDF: es lo que dejo salir el
-  // aviso corregido de la OT 484304, que el libro de despachos estaba tirando a la basura.
-  const _url = pdfUrl || '';
-  const _notas = [String(nota || ''), _url ? '' : _NOTA_SIN_PDF].filter(Boolean);
-  const ok = await _enviarCorreo({
-    email_admin: window.PEDRO_NOTIF_EMAIL,
-    ot_numero: _numOTCorreo(numero),
-    local: String(local),
-    fecha: String(fecha),
-    tecnico: String(tecnico),
-    tipo: tipo === 'preventivo' ? 'Preventivo' : 'Correctivo',
-    trabajo: _notas.join('\n\n'),
-    pdf_url: _url
-  }, clientId ? { sello: 'ot_' + clientId + '__admin' + (_url ? '' : _SELLO_SIN_PDF) } : undefined);
+async function _notificarOTCompletada(numero, local, tecnico, tipo, fecha, pdfUrl, nota, clientId, soloReservar) {
+  const aviso = _armarAvisoAdmin(numero, local, tecnico, tipo, fecha, pdfUrl, nota, clientId);
+  // `soloReservar`: el cierre lo deja anotado antes de mandarlo. Ver _reservarCorreo.
+  if (soloReservar) { _reservarCorreo(aviso.params, aviso.opts); return false; }
+  const ok = await _enviarCorreo(aviso.params, aviso.opts);
   if (!ok) {
     // Decir la verdad de POR QUE no salio. "Se enviará al recuperar la señal" era falso cuando
     // el problema era la cuota: el tecnico se quedaba tranquilo y el aviso no salia nunca.
@@ -5418,6 +5508,25 @@ async function _notificarOTCompletada(numero, local, tecnico, tipo, fecha, pdfUr
             : 'Aviso a administración pendiente — se enviará solo al recuperar la señal.');
   }
   return ok;
+}
+
+// El aviso a administracion, armado en un solo sitio: lo usan el envio y la reserva del cierre.
+function _armarAvisoAdmin(numero, local, tecnico, tipo, fecha, pdfUrl, nota, clientId) {
+  // Los DOS productores de este aviso —el cierre y la cola offline— pasan por aca, asi que el
+  // sufijo se aplica una sola vez y cubre a ambos. Ver _SELLO_SIN_PDF: es lo que dejo salir el
+  // aviso corregido de la OT 484304, que el libro de despachos estaba tirando a la basura.
+  const _url = pdfUrl || '';
+  const _notas = [String(nota || ''), _url ? '' : _NOTA_SIN_PDF].filter(Boolean);
+  return { params: {
+    email_admin: window.PEDRO_NOTIF_EMAIL,
+    ot_numero: _numOTCorreo(numero),
+    local: String(local),
+    fecha: String(fecha),
+    tecnico: String(tecnico),
+    tipo: tipo === 'preventivo' ? 'Preventivo' : 'Correctivo',
+    trabajo: _notas.join('\n\n'),
+    pdf_url: _url
+  }, opts: clientId ? { sello: 'ot_' + clientId + '__admin' + (_url ? '' : _SELLO_SIN_PDF) } : undefined };
 }
 
 async function guardarEnFirebase(otBase, desc, fecha) {
@@ -9978,8 +10087,62 @@ async function guardarYEnviarPDF() {
     if (pdfUrlCloudinary) console.log('PDF rescatado por URL derivada:', pdfUrlCloudinary);
   }
 
-  // --- Guardar en Firestore para el supervisor ---
+  /* ─── LOS DOS AVISOS SE ARMAN UNA VEZ Y SE RESERVAN ANTES DE MANDAR EL PRIMERO ─────────────
+     Lo que se reserva es lo que se envia. Ver _reservarCorreo (OT #411801, 30-12-2026). En una
+     edicion no se manda ningun correo, asi que tampoco se reserva. */
   let pdfUrlFirestore = null;
+  const email = snap.email;
+  const fechaAvisos = new Date().toLocaleDateString('es-CL');
+  let avisoLocal = null;
+  // ESTE es el aviso que le llega a administracion (PEDRO_NOTIF_EMAIL) y el que quedaba con el
+  // numero de la OT siguiente: 6 de los 23 casos revisados salieron por aca. Es la copia que abre
+  // Pedro: el enlace va a la VISTA (_urlPDFVista), no a la descarga (su audio del 24-09-2026).
+  // Si el local no tiene correo cargado, el aviso lo dice (antes fallaba mudo).
+  const _avisarAdmin = function(soloReservar) {
+    return _notificarOTCompletada(
+      snap.otNumero, snap.local, snap.tecnico, snap.tipo, fechaAvisos,
+      (typeof _urlPDFVista === 'function' && typeof _nombrePDFHoja === 'function')
+        ? _urlPDFVista(pdfUrlCloudinary || pdfUrlFirestore || '', _nombrePDFHoja(snap))
+        : (pdfUrlCloudinary || pdfUrlFirestore || ''),
+      email ? '' : 'ATENCION: el local "' + (snap.local || '') + '" no tiene correo configurado, no se le envio la OT.',
+      snap.clientId, soloReservar
+    );
+  };
+  const _reservarAvisos = function() {
+    if (snap.editandoOTId) return;
+    if (email) {
+      const _urlLocal = pdfUrlCloudinary || pdfUrlFirestore || '';
+      // Enlace a la VISTA, con el nombre de SMU en la ruta (ver _urlPDFVista). Con `_urlPDFDescarga`
+      // el local tenia que bajar el archivo para verlo (caso Pedro, 24-09-2026).
+      const _urlLocalEntrega = (typeof _urlPDFVista === 'function' && typeof _nombrePDFHoja === 'function')
+        ? _urlPDFVista(_urlLocal, _nombrePDFHoja(snap)) : _urlLocal;
+      avisoLocal = {
+        conPDF: !!_urlLocal,
+        params: {
+          email_admin: email,
+          ot_numero: _numOTCorreo(snap.otNumero),
+          local: String(snap.local || ''),
+          fecha: fechaAvisos,
+          tecnico: String(snap.tecnico),
+          tipo: snap.tipo === 'preventivo' ? 'Preventivo' : 'Correctivo',
+          trabajo: String(trabajoSnap) + (_urlLocal ? '' : '\n\n' + _NOTA_SIN_PDF),
+          pdf_url: _urlLocalEntrega
+        },
+        // El sello lleva el destinatario: este correo va al LOCAL y el otro a administracion. Son
+        // dos avisos distintos del mismo trabajo y no se pueden tapar entre si.
+        // Y lleva ademas SI TRAE PDF: ver _SELLO_SIN_PDF.
+        opts: snap.clientId ? { sello: 'ot_' + snap.clientId + '__local' + (_urlLocal ? '' : _SELLO_SIN_PDF) } : undefined
+      };
+      _reservarCorreo(avisoLocal.params, avisoLocal.opts);
+    }
+    _avisarAdmin(true);
+  };
+  // Con el enlace de Cloudinary se reserva ya, y cubre tambien los 25 s de `pdfs.add`. Sin el, se
+  // espera a saber si hay enlace de Firestore.
+  const _reservadoAntes = !!pdfUrlCloudinary;
+  if (_reservadoAntes) _reservarAvisos();
+
+  // --- Guardar en Firestore para el supervisor ---
   try {
     toast('Guardando PDF...');
     if (window._firebaseReady) {
@@ -10019,32 +10182,16 @@ async function guardarYEnviarPDF() {
     console.error('Error guardando PDF en Firestore:', e);
   }
 
+  if (!_reservadoAntes) _reservarAvisos();
+
   // --- Enviar email al admin del local con PDF adjunto (base64) ---
   // En una edicion de OT (solo admin) NO se reenvía correo.
-  const email = snap.email;
   if (email && !snap.editandoOTId) {
     toast('Enviando email con PDF...');
-    const _urlLocal = pdfUrlCloudinary || pdfUrlFirestore || '';
-    // Enlace a la VISTA, con el nombre de SMU en la ruta (ver _urlPDFVista). Con `_urlPDFDescarga`
-    // el local tenia que bajar el archivo para verlo (caso Pedro, 24-09-2026).
-    const _urlLocalEntrega = (typeof _urlPDFVista === 'function' && typeof _nombrePDFHoja === 'function')
-      ? _urlPDFVista(_urlLocal, _nombrePDFHoja(snap)) : _urlLocal;
-    const enviado = await _enviarCorreo({
-      email_admin: email,
-      ot_numero: _numOTCorreo(snap.otNumero),
-      local: String(snap.local || ''),
-      fecha: new Date().toLocaleDateString('es-CL'),
-      tecnico: String(snap.tecnico),
-      tipo: snap.tipo === 'preventivo' ? 'Preventivo' : 'Correctivo',
-      trabajo: String(trabajoSnap) + (_urlLocal ? '' : '\n\n' + _NOTA_SIN_PDF),
-      pdf_url: _urlLocalEntrega
-      // El sello lleva el destinatario: este correo va al LOCAL y el otro a administracion. Son
-      // dos avisos distintos del mismo trabajo y no se pueden tapar entre si.
-      // Y lleva ademas SI TRAE PDF: ver _SELLO_SIN_PDF.
-    }, snap.clientId ? { sello: 'ot_' + snap.clientId + '__local' + (_urlLocal ? '' : _SELLO_SIN_PDF) } : undefined);
+    const enviado = await _enviarCorreo(avisoLocal.params, avisoLocal.opts);
     // El toast no puede prometer un PDF que no viajo: el tecnico se va del local creyendo que
     // el comprobante ya llego.
-    toast(enviado ? (_urlLocal ? 'Email enviado con PDF' : 'Aviso enviado. El PDF va en un segundo correo.')
+    toast(enviado ? (avisoLocal.conPDF ? 'Email enviado con PDF' : 'Aviso enviado. El PDF va en un segundo correo.')
                   : 'PDF listo. El correo se enviara solo al recuperar el servicio.');
   }
 
@@ -10111,20 +10258,7 @@ async function guardarYEnviarPDF() {
   // Si el local no tiene correo cargado, el aviso viaja en la notificacion para que el admin
   // se entere (antes fallaba mudo: nadie sabia que el local nunca recibio su OT).
   if (!snap.editandoOTId) {
-    // ESTE es el aviso que le llega a administracion (PEDRO_NOTIF_EMAIL) y el que quedaba con el
-    // numero de la OT siguiente: es la ultima linea de la funcion, la mas lejos del snapshot y la
-    // que mas se alcanzo a pisar. 6 de los 23 casos revisados salieron por aca.
-    // Es la copia que abre Pedro en cotizaciones.emval@gmail.com: el enlace va a la VISTA
-    // (_urlPDFVista), no a la descarga. Es exactamente el correo de su audio del 24-09-2026.
-    _notificarOTCompletada(
-      snap.otNumero, snap.local, snap.tecnico, snap.tipo,
-      new Date().toLocaleDateString('es-CL'),
-      (typeof _urlPDFVista === 'function' && typeof _nombrePDFHoja === 'function')
-        ? _urlPDFVista(pdfUrlCloudinary || pdfUrlFirestore || '', _nombrePDFHoja(snap))
-        : (pdfUrlCloudinary || pdfUrlFirestore || ''),
-      email ? '' : 'ATENCION: el local "' + (snap.local || '') + '" no tiene correo configurado, no se le envio la OT.',
-      snap.clientId
-    );
+    _avisarAdmin(false);
   }
 
   return pdfUrlCloudinary || pdfUrlFirestore;

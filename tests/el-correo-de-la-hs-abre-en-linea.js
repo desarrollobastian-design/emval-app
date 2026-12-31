@@ -271,7 +271,8 @@ const vista = HAY_VISTA ? F._urlPDFVista : () => null;
   };
   // Linea de control: cada cuerpo tiene que traer los correos que se miden. El correo al local sale
   // por `_enviarCorreo` en main y por `_enviarCorreoConDetalle` en la rama del correo mal escrito.
-  chequear(/_enviarCorreo(ConDetalle)?\(\{/.test(cuerpos.guardarYEnviarPDF) && /_notificarOTCompletada\(/.test(cuerpos.guardarYEnviarPDF) &&
+  // Desde el 30-12-2026 el cierre arma el aviso del local una vez (`avisoLocal`) y envia ese objeto.
+  chequear(/_enviarCorreo(ConDetalle)?\((\{|avisoLocal\.params)/.test(cuerpos.guardarYEnviarPDF) && /_notificarOTCompletada\(/.test(cuerpos.guardarYEnviarPDF) &&
            /return pdfUrlCloudinary \|\| pdfUrlFirestore;/.test(cuerpos.guardarYEnviarPDF),
     'no se pudo aislar guardarYEnviarPDF entero: el chequeo no mediria nada');
   chequear(/_urlHSRescatada/.test(cuerpos.sincronizarEnlacesPDFPendientes), 'no se pudo aislar el rescate de la cola de enlaces');
@@ -295,7 +296,8 @@ const vista = HAY_VISTA ? F._urlPDFVista : () => null;
   sitios.forEach(([etq, ok]) => chequear(ok, etq + ': no arma el enlace con _urlPDFVista'));
   // El sumidero comun deja pasar la URL tal cual: el cambio va en los productores (los correos al
   // local no pasan por aca) y el sello no depende de la URL.
-  const notif = sinComentarios(fuente('_notificarOTCompletada') || '');
+  // El armado del aviso vive en `_armarAvisoAdmin` (30-12-2026); contra versiones anteriores no existe.
+  const notif = sinComentarios((fuente('_armarAvisoAdmin') || '') + '\n' + (fuente('_notificarOTCompletada') || ''));
   chequear(/pdf_url: _url\b/.test(notif) && notif.indexOf('_urlPDFDescarga') === -1 && notif.indexOf('_urlPDFVista') === -1,
     '_notificarOTCompletada transforma la URL: se normaliza en un solo lado y el correo al local queda fuera');
   const buenos = sitios.filter(x => x[1]).length;
@@ -841,6 +843,7 @@ async function probarVerPDFCotizacion() {
 
   const extra = ['_numOTCorreo', '_notificarOTCompletada', '_urlPDFSiYaEsta', '_leerEnlacesPDFPendientes',
     '_escribirEnlacesPDFPendientes', '_encolarEnlacePDF', 'sincronizarEnlacesPDFPendientes'];
+  if (fuente('_armarAvisoAdmin')) extra.push('_armarAvisoAdmin');
   const codExtra = extra.map(fuente);
   const decl = [/const _SELLO_SIN_PDF = [^;]*;/, /const _NOTA_SIN_PDF = [\s\S]*?;\n/, /var _KEY_ENLACES_PDF = [^;]*;/].map(declaracion);
   if (codExtra.some(c => !c) || decl.some(d => !d)) {

@@ -65,6 +65,7 @@ async function correr(otInicial, etiqueta) {
     _tecnicoActual: () => estado.usuario || '',
     _uid: () => 'uid_' + Math.random().toString(36).slice(2, 10),
     _agregarPDFaColaPendiente(){},
+    _reservarCorreo(){},          // la reserva del cierre (30-12-2026) no es lo que se mide aca
     CLOUDINARY: { cloudName: 'dcrf29tna' },
     async generarPDFRecepcionObra(){ return { output: t => t === 'blob' ? { size: 1 } : 'data:application/pdf;base64,AAAA' }; },
     async agregarFotosAlPDF(){},
@@ -115,7 +116,8 @@ async function correr(otInicial, etiqueta) {
     ${codGuardar}
     return async function(){
       // _notificarOTCompletada real (index.html 3174), sin recortar.
-      globalThis._notificarOTCompletada = async function(numero, local, tecnico, tipo, fecha, pdfUrl, nota) {
+      globalThis._notificarOTCompletada = async function(numero, local, tecnico, tipo, fecha, pdfUrl, nota, clientId, soloReservar) {
+        if (soloReservar) return false;
         return _enviarCorreo({
           email_admin: window.PEDRO_NOTIF_EMAIL,
           ot_numero: _numOTCorreo(numero),
