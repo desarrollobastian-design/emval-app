@@ -73,6 +73,12 @@ function __coleccion(nombre) {
         },
         set: function(d, opts) {
           window.__ESCRITURAS.push({ op: 'set', coleccion: nombre, docId: id, datos: d, opts: opts, offline: window.__OFFLINE });
+          // __COLGAR_ENLACE: solo se cuelga la escritura que enlaza el PDF en la orden (la OT ya
+          // quedo creada). Deja el cierre detenido entre el correo al local y la copia (OT 411801).
+          if (window.__COLGAR_ENLACE && nombre === 'ordenes' && d && d.pdfHojaGen) {
+            window.__COLGADAS.push('set:enlace');
+            return new Promise(function(){});
+          }
           return __promesaNube('set:' + nombre).then(function(){
             window.__DOCS[nombre + '/' + id] = Object.assign({}, window.__DOCS[nombre + '/' + id] || {}, d);
           });
@@ -150,9 +156,11 @@ window.emailjs = {
                           promesa rechaza, con el retardo de __CORREO_MS para que la app lo
                           clasifique como "pudo haber salido" y no como "no salio".
          'cuelga'       → no resuelve nunca: la señal muerta de verdad.
+         'cuelga-admin' → solo se cuelga la copia a administracion: la app muere a mitad de ese POST.
        Por defecto no cambia nada, para que prueba-offline.js siga midiendo lo mismo. */
     var modo = window.__CORREO_MODO || '';
     if (modo === 'cuelga') return new Promise(function(){});
+    if (modo === 'cuelga-admin' && params && params.email_admin === window.PEDRO_NOTIF_EMAIL) return new Promise(function(){});
     if (modo === 'sale-y-falla') {
       return new Promise(function(_, rechazar) {
         setTimeout(function(){ rechazar(new TypeError('Failed to fetch')); }, window.__CORREO_MS || 3000);
